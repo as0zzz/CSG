@@ -3,36 +3,55 @@ export interface Task {
   code: string;
   title: string;
   section: string;
-  contractor_id: string;
-  responsible_id: string;
-  linear: boolean;
-  axis_id: string | null;
-  start_m: number | null;
-  end_m: number | null;
-  location: string;
   start_date: string;
   end_date: string;
   duration_days: number;
-  actual_start: string | null;
-  actual_end: string | null;
-  unit: "м" | "м³" | "м²" | "шт" | "т";
-  planned: string;
-  status: "planned" | "in_progress" | "suspended" | "completed";
   predecessor_ids: string[];
   version: number;
+  /* ── линейный пикетаж и прогресс ── */
+  pk_start: number;    // пикет начала участка (метры от ПК 0)
+  pk_end: number;      // пикет конца участка
+  progress_pct: number; // процент завершения 0–100
+  unit: string;        // единица измерения (м, м², м³, шт)
+  volume: number;      // плановый объём
+  actual_volume: number; // фактический объём
+  cost_plan?: number;  // плановая стоимость, руб.
+  cost_actual?: number; // фактическая стоимость, руб.
+  resource_name?: string; // бригада / ресурс
+  resource_units?: number; // кол-во единиц ресурса в смену
 }
-export interface ScheduleOptions {
-  responsibles: { id: string; name: string }[];
-  contractors: { id: string; name: string }[];
-  axes: { id: string; name: string; path: string; start_m: number; end_m: number }[];
+export interface Alert {
+  id: string;
+  level: "critical" | "warning" | "info";
+  kind: string;       // "deadline" | "conflict" | "delay" | "progress" | "module"
+  task_id: string;
+  message: string;
+  created_at: string;
+  acknowledged: boolean;
+}
+export interface ProjectModule {
+  id: string;
+  name: string;
+  kind: "ksg" | "cv" | "gnss" | "telemetry" | "reports" | "custom";
+  enabled: boolean;
+  status: "active" | "pending" | "error";
+  config: Record<string, unknown>;
 }
 export interface Schedule {
   project_id: string;
-  project: { id: string; code: string; name: string; start_date: string };
+  project: {
+    id: string;
+    code: string;
+    name: string;
+    start_date: string;
+    pk_start: number;   // начальный пикет проекта
+    pk_end: number;     // конечный пикет проекта
+  };
   tasks: Task[];
   links: { id: string; from: string; to: string }[];
+  alerts: Alert[];
+  modules: ProjectModule[];
   editable: boolean;
-  options: ScheduleOptions;
 }
 export const DAY = 86400000;
 export const day = (value: string) => Date.parse(value + "T00:00:00Z") / DAY;
@@ -108,5 +127,9 @@ export function analyze(tasks: Task[]) {
       )
       .map((p) => ({ from: p, to: t.id })),
   );
-  return { critical, duration, rank, conflicts, order };
+  const totalFloat = new Map<string, number>();
+  order.forEach((id) => {
+    totalFloat.set(id, (late.get(id) ?? 0) - (early.get(id) ?? 0));
+  });
+  return { critical, duration, rank, conflicts, order, early, late, finish, totalFloat };
 }

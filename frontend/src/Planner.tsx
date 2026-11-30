@@ -3,14 +3,21 @@ import {
   Activity,
   ArrowLeft,
   ArrowRight,
+  Bell,
   CalendarDays,
   Check,
   ChevronDown,
   Download,
   GitBranch,
   GripVertical,
+  History,
+  Layers,
   Link2,
   LogOut,
+  Map as MapIcon,
+  Percent,
+  Play,
+  Plug,
   Plus,
   RefreshCw,
   Search,
@@ -22,10 +29,25 @@ import {
 import { api } from "./api";
 import { Recorder } from "./recorder";
 import {
+  fmtMoneyShort,
+  initialPanelsState,
+  PanelKey,
+  PanelPlacement,
+  PanelState,
+  SpiderCatalogBar,
+  SpiderPanelsZone,
+  TABLE_COLUMNS_CATALOG,
+  TableColumnKey,
+  taskCostPlan,
+  taskResource,
+} from "./SpiderDetails";
+import {
+  Alert,
   analyze,
   dateLabel,
   day,
   iso,
+  ProjectModule,
   Schedule,
   shift,
   sorted,
@@ -48,14 +70,6 @@ const names: Record<string, string> = {
   "action.failed": "Ошибка действия",
   "task.create": "Создание работы",
   "task.update": "Изменение работы",
-  "task.schedule": "Изменение срока",
-  "task.status": "Изменение статуса",
-  "task.quantity": "Изменение объёма",
-  "task.stationing": "Изменение места / пикетажа",
-  "task.assignment": "Изменение ответственного",
-  "task.classification": "Изменение раздела КСГ",
-  "task.move": "Перенос работы",
-  "task.resize": "Изменение длительности",
   "task.archive": "Удаление из графика",
   "schedule.recalculate": "Расчёт по связям",
   "session.resume": "Открытие сессии",
@@ -65,19 +79,6 @@ const names: Record<string, string> = {
   "export.requested": "Выгрузка записи",
   "dependency.edit": "Изменение связей",
 };
-const statusNames: Record<Task["status"], string> = {
-  planned: "Запланирована",
-  in_progress: "В работе",
-  suspended: "Приостановлена",
-  completed: "Завершена",
-};
-const statusOptions: { value: Task["status"]; label: string }[] = [
-  { value: "planned", label: statusNames.planned },
-  { value: "in_progress", label: statusNames.in_progress },
-  { value: "suspended", label: statusNames.suspended },
-  { value: "completed", label: statusNames.completed },
-];
-const units: Task["unit"][] = ["м", "м³", "м²", "шт", "т"];
 const nowDate = () => new Date().toLocaleDateString("sv-SE");
 const EMPTY_STATUS = {
   ready: false,
@@ -90,219 +91,11 @@ const EMPTY_STATUS = {
 const inputTask = (t: Task) => ({
   code: t.code,
   title: t.title,
-  section: t.section,
-  contractor_id: t.contractor_id,
-  responsible_id: t.responsible_id,
-  linear: t.linear,
-  axis_id: t.axis_id,
-  start_m: t.start_m,
-  end_m: t.end_m,
-  location: t.location,
   start_date: t.start_date,
   duration_days: t.duration_days,
-  actual_start: t.actual_start,
-  actual_end: t.actual_end,
-  unit: t.unit,
-  planned: t.planned,
-  status: t.status,
-  reason: "",
   predecessor_ids: t.predecessor_ids,
   version: t.version,
 });
-const fieldNames: Record<string, string> = {
-  code: "Код",
-  title: "Название",
-  section: "Раздел",
-  contractor_id: "Подрядчик",
-  responsible_id: "Ответственный",
-  linear: "Тип места",
-  axis_id: "Ось / путь",
-  start_m: "Начальный пикет",
-  end_m: "Конечный пикет",
-  location: "Место выполнения",
-  start_date: "Начало по плану",
-  end_date: "Окончание по плану",
-  duration_days: "Длительность",
-  actual_start: "Фактическое начало",
-  actual_end: "Фактическое окончание",
-  unit: "Единица объёма",
-  planned: "Плановый объём",
-  status: "Статус",
-  predecessor_ids: "Предшествующие работы",
-};
-function eventSummary(event: Obj) {
-  const payload = event.payload || {};
-  if (payload.entity === "dependency") {
-    const added = payload.added?.length || 0;
-    const removed = payload.removed?.length || 0;
-    return [added ? `Добавлено связей: ${added}` : "", removed ? `Удалено связей: ${removed}` : ""]
-      .filter(Boolean).join(" · ") || "Связи без изменений";
-  }
-  const changes = payload.change_set as Obj[] | undefined;
-  if (changes?.length) {
-    const names = [...new Set(changes.flatMap((change) => Object.keys(change.fields || {})))];
-    const operations = changes.filter((change) => change.operation === "created" || change.operation === "removed");
-    const labels = names.map((name) => fieldNames[name] || name);
-    if (operations.some((change) => change.operation === "created")) labels.unshift("Создана работа");
-    if (operations.some((change) => change.operation === "removed")) labels.unshift("Убрана работа");
-    if (changes.some((change) => change.entity === "dependency")) labels.push("Изменены связи");
-    return [...new Set(labels)].join(" · ") || "Изменение графика";
-  }
-  return payload.code || payload.target || payload.kind || payload.operation || payload.field || event.result?.error || "—";
-}
-function eventLabel(event: Obj) {
-  const completedKind = event.kind === "action.succeeded" ? event.payload?.kind : null;
-  const kind = completedKind || event.kind;
-  const label = names[kind] || kind;
-  return completedKind ? `${label} · выполнено` : label;
-}
-
-type NetworkNodePosition = { id: string; x: number; y: number };
-type NetworkPoint = [number, number];
-type NetworkSegment = { from: NetworkPoint; to: NetworkPoint };
-
-function roundedOrthogonalPath(points: NetworkPoint[], radius = 7) {
-  const format = (value: number) => value.toFixed(1);
-  let path = `M${format(points[0][0])} ${format(points[0][1])}`;
-
-  for (let i = 1; i < points.length - 1; i++) {
-    const [x, y] = points[i];
-    const [prevX, prevY] = points[i - 1];
-    const [nextX, nextY] = points[i + 1];
-    const inX = x - prevX;
-    const inY = y - prevY;
-    const outX = nextX - x;
-    const outY = nextY - y;
-    const inLength = Math.hypot(inX, inY);
-    const outLength = Math.hypot(outX, outY);
-    if (inLength < 0.1 || outLength < 0.1) continue;
-
-    const bend = Math.min(radius, inLength / 2, outLength / 2);
-    path += ` L${format(x - (inX / inLength) * bend)} ${format(y - (inY / inLength) * bend)}`;
-    path += ` Q${format(x)} ${format(y)} ${format(x + (outX / outLength) * bend)} ${format(y + (outY / outLength) * bend)}`;
-  }
-
-  const [lastX, lastY] = points[points.length - 1];
-  return `${path} L${format(lastX)} ${format(lastY)}`;
-}
-
-function segmentHitsNode(
-  from: NetworkPoint,
-  to: NetworkPoint,
-  node: NetworkNodePosition,
-) {
-  const left = node.x - 9;
-  const right = node.x + 189;
-  const top = node.y - 9;
-  const bottom = node.y + 79;
-
-  if (Math.abs(from[1] - to[1]) < 0.1) {
-    const low = Math.min(from[0], to[0]);
-    const high = Math.max(from[0], to[0]);
-    return from[1] > top && from[1] < bottom && high > left && low < right;
-  }
-  if (Math.abs(from[0] - to[0]) < 0.1) {
-    const low = Math.min(from[1], to[1]);
-    const high = Math.max(from[1], to[1]);
-    return from[0] > left && from[0] < right && high > top && low < bottom;
-  }
-  return true;
-}
-
-function pathCrossingCost(points: NetworkPoint[], routed: NetworkSegment[]) {
-  let cost = 0;
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1];
-    const b = points[i];
-    if (Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) < 0.1) continue;
-    for (const segment of routed) {
-      const c = segment.from;
-      const d = segment.to;
-      if (Math.abs(c[0] - d[0]) + Math.abs(c[1] - d[1]) < 0.1) continue;
-      const aHorizontal = Math.abs(a[1] - b[1]) < 0.1;
-      const cHorizontal = Math.abs(c[1] - d[1]) < 0.1;
-
-      if (aHorizontal && cHorizontal && Math.abs(a[1] - c[1]) < 0.1) {
-        const overlap = Math.min(Math.max(a[0], b[0]), Math.max(c[0], d[0])) -
-          Math.max(Math.min(a[0], b[0]), Math.min(c[0], d[0]));
-        if (overlap > 2) cost += 500 + overlap * 2;
-        continue;
-      }
-      if (!aHorizontal && !cHorizontal && Math.abs(a[0] - c[0]) < 0.1) {
-        const overlap = Math.min(Math.max(a[1], b[1]), Math.max(c[1], d[1])) -
-          Math.max(Math.min(a[1], b[1]), Math.min(c[1], d[1]));
-        if (overlap > 2) cost += 500 + overlap * 2;
-        continue;
-      }
-
-      const horizontal = aHorizontal ? [a, b] : [c, d];
-      const vertical = aHorizontal ? [c, d] : [a, b];
-      const crosses =
-        Math.min(horizontal[0][0], horizontal[1][0]) <= vertical[0][0] &&
-        vertical[0][0] <= Math.max(horizontal[0][0], horizontal[1][0]) &&
-        Math.min(vertical[0][1], vertical[1][1]) <= horizontal[0][1] &&
-        horizontal[0][1] <= Math.max(vertical[0][1], vertical[1][1]);
-      if (crosses) cost += 180;
-    }
-  }
-  return cost;
-}
-
-function networkLinkPoints(
-  sx: number,
-  sy: number,
-  tx: number,
-  ty: number,
-  obstacles: NetworkNodePosition[],
-  routed: NetworkSegment[],
-) {
-  const score = (points: NetworkPoint[]) => {
-    let length = 0;
-    for (let i = 1; i < points.length; i++) {
-      length += Math.abs(points[i][0] - points[i - 1][0]) +
-        Math.abs(points[i][1] - points[i - 1][1]);
-    }
-    return length + Math.max(0, points.length - 2) * 8 +
-      pathCrossingCost(points, routed);
-  };
-
-  if (!obstacles.length) {
-    const bendXs = [sx + (tx - sx) / 2, sx + 14, tx - 14];
-    return bendXs
-      .map((bendX) => [[sx, sy], [bendX, sy], [bendX, ty], [tx, ty]] as NetworkPoint[])
-      .sort((left, right) => score(left) - score(right))[0];
-  }
-
-  const exitX = sx + 14;
-  const entryX = tx - 14;
-  const boundaries = obstacles
-    .flatMap((node) => [node.y - 14, node.y + 84])
-    .sort((a, b) => a - b);
-  const lanes = new Set([sy, ty, (sy + ty) / 2, ...boundaries]);
-  for (let i = 1; i < boundaries.length; i++) {
-    if (boundaries[i] - boundaries[i - 1] > 18)
-      lanes.add((boundaries[i] + boundaries[i - 1]) / 2);
-  }
-
-  const candidates = [...lanes].map((laneY) => [
-    [sx, sy],
-    [exitX, sy],
-    [exitX, laneY],
-    [entryX, laneY],
-    [entryX, ty],
-    [tx, ty],
-  ] as NetworkPoint[]);
-  const valid = candidates.filter((points) => {
-    for (let i = 1; i < points.length; i++) {
-      if (obstacles.some((node) => segmentHitsNode(points[i - 1], points[i], node)))
-        return false;
-    }
-    return true;
-  });
-
-  return (valid.length ? valid : candidates)
-    .sort((left, right) => score(left) - score(right))[0];
-}
 
 export default function Planner() {
   const [user, setUser] = useState<Obj | null>(null),
@@ -333,6 +126,21 @@ export default function Planner() {
     [events, setEvents] = useState<Obj[]>([]),
     [eventCount, setEventCount] = useState(0),
     [detail, setDetail] = useState<Obj | null>(null);
+  const [snapshots, setSnapshots] = useState<Obj[]>([]),
+    [activeSnap, setActiveSnap] = useState<Obj | null>(null),
+    [playing, setPlaying] = useState(false),
+    [mapGranularity, setMapGranularity] = useState<"50m" | "100m" | "zones">("50m"),
+    [selectedSegIdx, setSelectedSegIdx] = useState<number>(0);
+  const [catalogOpen, setCatalogOpen] = useState(false),
+    [extraCols, setExtraCols] = useState<Record<TableColumnKey, boolean>>({
+      cost: false,
+      volume: false,
+      hours: false,
+      float: false,
+      resource: false,
+    }),
+    [spiderPanels, setSpiderPanels] = useState<PanelState[]>(initialPanelsState),
+    [ganttHeight, setGanttHeight] = useState<number>(560);
   const recorder = useRef<Recorder | null>(null),
     live = useRef<Obj>({}),
     grid = useRef<HTMLDivElement | null>(null),
@@ -340,6 +148,7 @@ export default function Planner() {
     lastDrag = useRef(0),
     scrollTimer = useRef<ReturnType<typeof setTimeout>>(),
     searchTimer = useRef<ReturnType<typeof setTimeout>>(),
+    playRef = useRef<ReturnType<typeof setInterval>>(),
     busyRef = useRef(false);
   busyRef.current = busy;
   const tasks = sorted(plan?.tasks || []),
@@ -360,7 +169,18 @@ export default function Planner() {
   const start = pan ?? minimum,
     days = Math.max(24, Math.min(730, maximum - start + 8)),
     width = days * scale,
-    leftWidth = 490,
+    activeExtraCols = TABLE_COLUMNS_CATALOG.filter((c) => extraCols[c.key]),
+    extraWidth = activeExtraCols.reduce((s, c) => s + c.width, 0),
+    leftWidth = 530 + extraWidth,
+    gridCols = [
+      "30px",
+      "46px",
+      "minmax(0, 1fr)",
+      "45px",
+      "95px",
+      "40px",
+      ...activeExtraCols.map((c) => `${c.width}px`),
+    ].join(" "),
     rowHeight = 54;
   const duration = tasks.length ? maximum - minimum + 1 : 0,
     today = day(nowDate());
@@ -388,23 +208,9 @@ export default function Planner() {
       .map((t) => ({
         id: t.id,
         code: t.code,
-        title: t.title,
-        section: t.section,
-        contractor_id: t.contractor_id,
-        responsible_id: t.responsible_id,
-        linear: t.linear,
-        axis_id: t.axis_id,
-        start_m: t.start_m,
-        end_m: t.end_m,
-        location: t.location,
         start: t.start_date,
         end: t.end_date,
         duration: t.duration_days,
-        actual_start: t.actual_start,
-        actual_end: t.actual_end,
-        unit: t.unit,
-        planned: t.planned,
-        status: t.status,
         predecessors: t.predecessor_ids,
         version: t.version,
       })),
@@ -491,9 +297,24 @@ export default function Planner() {
     const timer = setTimeout(() => setNotice(""), 4500);
     return () => clearTimeout(timer);
   }, [notice]);
+  async function loadSnapshots() {
+    if (!pid) return;
+    try {
+      const data = await api(`/projects/${pid}/playback/snapshots`);
+      setSnapshots(data);
+    } catch {}
+  }
+  useEffect(() => {
+    if (view === "playback" && pid && user) void loadSnapshots();
+  }, [view, pid, user?.id]);
+  useEffect(() => () => clearInterval(playRef.current), []);
   useEffect(() => {
     const node = document.querySelector<HTMLElement>('[data-editor="true"]');
     if (!node) return;
+    const focus = node.querySelector<HTMLElement>(
+      'input[name="title"], input, select',
+    );
+    focus?.focus();
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !busyRef.current) {
         setPopup(null);
@@ -535,21 +356,13 @@ export default function Planner() {
       if (!response.ok)
         throw new Error(result.detail || "Не удалось сохранить график");
       if (result.tasks) {
-        const previousIds = new Set((plan?.tasks || []).map((task) => task.id));
-        const changedTask = old
-          ? result.tasks.find((task: Task) => task.id === old.id)
-          : result.tasks.find((task: Task) => !previousIds.has(task.id));
         applyPlan(result);
         if (old) setUndo(old);
-        await record(
-          "action.succeeded",
-          { kind, task_id: changedTask?.id || old?.id || null, code: changedTask?.code || null },
-          action,
-          { ok: true, task_id: changedTask?.id || old?.id || null },
-        );
-      } else {
-        await record("action.succeeded", { kind }, action, { ok: true });
       }
+      await record("action.succeeded", { kind }, action, {
+        ok: true,
+        task_id: old?.id,
+      });
       await recorder.current.flush();
       setEditor(null);
       setPopup(null);
@@ -580,28 +393,12 @@ export default function Planner() {
     let n = 1;
     const code = (i: number) => String(i).padStart(2, "0");
     while (codes.has(code(n))) n++;
-    const options = plan?.options;
-    const axis = options?.axes[0];
     setSelected("");
     setEditor({
       code: code(n),
       title: "",
-      section: "Основные работы",
-      contractor_id: options?.contractors[0]?.id || "",
-      responsible_id: user?.id || options?.responsibles[0]?.id || "",
-      linear: !!axis,
-      axis_id: axis?.id || null,
-      start_m: axis?.start_m ?? null,
-      end_m: axis ? Math.min(axis.start_m + 100, axis.end_m) : null,
-      location: "",
       start_date: startDate || iso(start),
       duration_days: 1,
-      actual_start: null,
-      actual_end: null,
-      unit: "м",
-      planned: "100",
-      status: "planned",
-      reason: "",
       predecessor_ids: [],
       version: 1,
     });
@@ -626,7 +423,7 @@ export default function Planner() {
       if (target) {
         setTraceId(target);
         const data = await api(
-          `/projects/${pid}/recorder/sessions/${target}/events?limit=500&latest=true`,
+          `/projects/${pid}/recorder/sessions/${target}/events?limit=500`,
         );
         setEvents(data.items);
         setEventCount(data.total);
@@ -997,6 +794,10 @@ export default function Planner() {
           {[
             ["gantt", "Диаграмма Ганта", CalendarDays],
             ["network", "Сетевой график", GitBranch],
+            ["linear", "Карта участков", MapIcon],
+            ["alerts", "Алерты", Bell],
+            ["playback", "Плейбэк", History],
+            ["modules", "Модули", Plug],
             ["recorder", "Чёрный ящик", Activity],
           ].map(([key, title, Icon]: any) => (
             <button
@@ -1007,6 +808,9 @@ export default function Planner() {
               <Icon size={16} />
               {title}
               {key === "recorder" && <span className="tab-tag">REC</span>}
+              {key === "alerts" && (plan?.alerts?.length || 0) > 0 && (
+                <span className="tab-tag">{plan?.alerts?.length}</span>
+              )}
             </button>
           ))}
         </div>
@@ -1057,27 +861,41 @@ export default function Planner() {
                   <span className="stats-chip">{plan.links.length} связей</span>
                 </div>
               </div>
-              <button
-                className="ksg-button new-project compact"
-                onClick={() =>
-                  setPopup({
-                    kind: "project",
-                    name: "Новый график",
-                    start_date: nowDate(),
-                  })
-                }
-                disabled={
-                  !editable &&
-                  !(projects.find((p) => p.id === pid)?.roles || []).includes(
-                    "ProjectAdmin",
-                  )
-                }
-              >
-                <Plus size={15} />
-                Новый график
-              </button>
+              {view === "modules" ? (
+                <button
+                  className="ksg-button new-project compact"
+                  onClick={() =>
+                    setPopup({
+                      kind: "module",
+                      name: "",
+                      module_kind: "custom",
+                      description: "",
+                    })
+                  }
+                  disabled={!editable}
+                >
+                  <Plus size={15} />
+                  Новый модуль
+                </button>
+              ) : (
+                <button
+                  className="ksg-button new-project compact"
+                  onClick={() =>
+                    setPopup({
+                      kind: "project",
+                      name: "",
+                      code: "",
+                      start_date: nowDate(),
+                    })
+                  }
+                  disabled={!editable}
+                >
+                  <Plus size={15} />
+                  Новый график
+                </button>
+              )}
             </div>
-            {view !== "recorder" && !editable && (
+            {view !== "recorder" && view !== "playback" && view !== "modules" && !editable && (
               <div className="readonly-banner">
                 <ShieldCheck size={16} />
                 <span>
@@ -1085,7 +903,7 @@ export default function Planner() {
                 </span>
               </div>
             )}
-            {view !== "recorder" && (
+            {["gantt", "network", "linear"].includes(view) && (
               <div className="ksg-toolbar">
                 <div className="toolbar-group">
                   <button
@@ -1222,7 +1040,7 @@ export default function Planner() {
                 </div>
               </div>
             )}
-            {view !== "recorder" && (
+            {["gantt", "network", "linear"].includes(view) && (
               <div className="board-meta">
                 <div>
                   <span className="legend normal" />
@@ -1259,11 +1077,87 @@ export default function Planner() {
                 </span>
               </div>
             )}
-            {view === "gantt" && (
-              <section className="gantt-surface">
+            {view === "gantt" && (() => {
+              const togglePanel = (key: PanelKey) =>
+                setSpiderPanels((prev) =>
+                  prev.map((p) => (p.key === key ? { ...p, enabled: !p.enabled } : p)),
+                );
+              const changePlacement = (key: PanelKey, placement: PanelPlacement) =>
+                setSpiderPanels((prev) =>
+                  prev.map((p) => (p.key === key ? { ...p, placement } : p)),
+                );
+              const movePanel = (key: PanelKey, dir: "up" | "down") =>
+                setSpiderPanels((prev) => {
+                  const cur = prev.find((p) => p.key === key);
+                  if (!cur) return prev;
+                  const sameZone = prev.filter((p) => p.enabled && p.placement === cur.placement);
+                  const idx = sameZone.findIndex((p) => p.key === key);
+                  if (dir === "up" && idx === 0 && cur.placement === "below") {
+                    return prev.map((p) => (p.key === key ? { ...p, placement: "above" } : p));
+                  }
+                  if (dir === "down" && idx === sameZone.length - 1 && cur.placement === "above") {
+                    return prev.map((p) => (p.key === key ? { ...p, placement: "below" } : p));
+                  }
+                  const swapWith = dir === "up" ? sameZone[idx - 1] : sameZone[idx + 1];
+                  if (!swapWith) return prev;
+                  const next = [...prev];
+                  const a = next.findIndex((p) => p.key === key);
+                  const b = next.findIndex((p) => p.key === swapWith.key);
+                  [next[a], next[b]] = [next[b], next[a]];
+                  return next;
+                });
+              const dragFloating = (key: PanelKey, x: number, y: number) =>
+                setSpiderPanels((prev) =>
+                  prev.map((p) => (p.key === key ? { ...p, x, y } : p)),
+                );
+              return (
+              <>
+              <SpiderCatalogBar
+                open={catalogOpen}
+                onToggleOpen={() => setCatalogOpen((v) => !v)}
+                columns={extraCols}
+                onToggleColumn={(k) =>
+                  setExtraCols((prev) => ({ ...prev, [k]: !prev[k] }))
+                }
+                panels={spiderPanels}
+                onTogglePanel={togglePanel}
+                onChangePlacement={changePlacement}
+              />
+              <SpiderPanelsZone
+                zone="above"
+                projectName={plan.project.name}
+                projectStart={plan.project.start_date}
+                tasks={tasks}
+                panels={spiderPanels}
+                onTogglePanel={togglePanel}
+                onMovePanel={movePanel}
+                onChangePlacement={changePlacement}
+                onDragFloating={dragFloating}
+                onSelectTask={(taskId) => {
+                  const found = byId.get(taskId);
+                  if (found) selectTask(found, true);
+                }}
+              />
+              <section
+                className="gantt-surface"
+                style={{ height: ganttHeight, flex: "none" }}
+              >
                 <div
                   className="gantt-scroll"
                   ref={grid}
+                  onWheel={(e) => {
+                    const el = e.currentTarget;
+                    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+                    const noVertScroll = el.scrollHeight <= el.clientHeight + 2;
+                    const atTop = el.scrollTop <= 0 && e.deltaY < 0;
+                    const atBottom =
+                      el.scrollTop + el.clientHeight >= el.scrollHeight - 2 &&
+                      e.deltaY > 0;
+                    if (noVertScroll || atTop || atBottom) {
+                      const main = el.closest(".ksg-main");
+                      if (main) main.scrollTop += e.deltaY;
+                    }
+                  }}
                   onScroll={() => {
                     clearTimeout(scrollTimer.current);
                     scrollTimer.current = setTimeout(
@@ -1282,12 +1176,21 @@ export default function Planner() {
                     style={{ width: leftWidth + width, minWidth: "100%" }}
                   >
                     <div className="gantt-head">
-                      <div className="task-head" style={{ width: leftWidth }}>
+                      <div
+                        className="task-head"
+                        style={{ width: leftWidth, gridTemplateColumns: gridCols }}
+                      >
                         <span />
                         <span>Код</span>
                         <span>Работа</span>
                         <span>Дней</span>
                         <span>Предшественники</span>
+                        <span>%</span>
+                        {extraCols.cost && <span>Расходы</span>}
+                        {extraCols.volume && <span>Объём</span>}
+                        {extraCols.hours && <span>Часы</span>}
+                        {extraCols.float && <span>Резерв</span>}
+                        {extraCols.resource && <span>Ресурс</span>}
                       </div>
                       <div className="time-head" style={{ width }}>
                         <div className="months">
@@ -1357,7 +1260,7 @@ export default function Planner() {
                           >
                             <div
                               className="task-cells"
-                              style={{ width: leftWidth }}
+                              style={{ width: leftWidth, gridTemplateColumns: gridCols }}
                               onClick={() => selectTask(source)}
                               onDoubleClick={() => selectTask(source, true)}
                               data-track="task.row"
@@ -1367,18 +1270,13 @@ export default function Planner() {
                               <b className="task-code">{t.code}</b>
                               <button
                                 className="task-title"
-                                title={`${t.title}\n${t.planned} ${t.unit} · ${t.linear ? `${t.start_m ?? "—"}–${t.end_m ?? "—"} м` : t.location || "Место не указано"} · ${statusNames[t.status]}`}
+                                title={t.title}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   selectTask(source, true);
                                 }}
                               >
-                                <span>{t.title}</span>
-                                <small>
-                                  {t.planned} {t.unit} · {t.linear
-                                    ? `${t.start_m ?? "—"}–${t.end_m ?? "—"} м`
-                                    : t.location || "Место не указано"} · {statusNames[t.status]}
-                                </small>
+                                {t.title}
                               </button>
                               <span className="task-duration">
                                 {t.duration_days}
@@ -1389,6 +1287,34 @@ export default function Planner() {
                                   .filter(Boolean)
                                   .join(", ") || "—"}
                               </span>
+                              <span className="task-progress" style={{color: t.progress_pct >= 100 ? '#16a34a' : t.progress_pct > 0 ? '#2563eb' : '#94a3b8'}}>
+                                {t.progress_pct}%
+                              </span>
+                              {extraCols.cost && (
+                                <span className="task-extra" title={`План: ${taskCostPlan(t).toLocaleString("ru-RU")} ₽`}>
+                                  {fmtMoneyShort(taskCostPlan(t))}
+                                </span>
+                              )}
+                              {extraCols.volume && (
+                                <span className="task-extra">
+                                  {t.actual_volume}/{t.volume} {t.unit}
+                                </span>
+                              )}
+                              {extraCols.hours && (
+                                <span className="task-extra">
+                                  {t.duration_days * 8}ч
+                                </span>
+                              )}
+                              {extraCols.float && (
+                                <span className="task-extra">
+                                  {metrics.totalFloat.get(t.id) ?? 0}д
+                                </span>
+                              )}
+                              {extraCols.resource && (
+                                <span className="task-extra res" title={taskResource(t).name}>
+                                  {taskResource(t).name}
+                                </span>
+                              )}
                             </div>
                             <div
                               className="timeline-row"
@@ -1495,6 +1421,9 @@ export default function Planner() {
                                   }
                                 }}
                               >
+                                {t.progress_pct > 0 && (
+                                  <span className="bar-progress" style={{width: `${Math.min(100, t.progress_pct)}%`}} />
+                                )}
                                 {editable && (
                                   <span
                                     className="bar-handle start"
@@ -1630,8 +1559,69 @@ export default function Planner() {
                     длительность — за край
                   </span>
                 </div>
+                <div
+                  className="gantt-resizer"
+                  title="Потяните вверх или вниз, чтобы растянуть или сжать окно графика (двойной клик — по всем работам)"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    const startY = e.clientY;
+                    const startH = ganttHeight;
+                    const onMove = (ev: MouseEvent) => {
+                      setGanttHeight(
+                        Math.max(280, Math.min(2400, startH + ev.clientY - startY)),
+                      );
+                    };
+                    const onUp = () => {
+                      window.removeEventListener("mousemove", onMove);
+                      window.removeEventListener("mouseup", onUp);
+                    };
+                    window.addEventListener("mousemove", onMove);
+                    window.addEventListener("mouseup", onUp);
+                  }}
+                  onDoubleClick={() => {
+                    const full = Math.max(420, visible.length * rowHeight + 135);
+                    setGanttHeight((h) => (Math.abs(h - full) < 20 ? 560 : full));
+                  }}
+                >
+                  <span className="gantt-resizer-bar" />
+                  <small>
+                    Высота графика: {ganttHeight}px — потяните, чтобы растянуть
+                  </small>
+                </div>
               </section>
-            )}
+              <SpiderPanelsZone
+                zone="below"
+                projectName={plan.project.name}
+                projectStart={plan.project.start_date}
+                tasks={tasks}
+                panels={spiderPanels}
+                onTogglePanel={togglePanel}
+                onMovePanel={movePanel}
+                onChangePlacement={changePlacement}
+                onDragFloating={dragFloating}
+                onSelectTask={(taskId) => {
+                  const found = byId.get(taskId);
+                  if (found) selectTask(found, true);
+                }}
+              />
+              <SpiderPanelsZone
+                zone="floating"
+                projectName={plan.project.name}
+                projectStart={plan.project.start_date}
+                tasks={tasks}
+                panels={spiderPanels}
+                onTogglePanel={togglePanel}
+                onMovePanel={movePanel}
+                onChangePlacement={changePlacement}
+                onDragFloating={dragFloating}
+                onSelectTask={(taskId) => {
+                  const found = byId.get(taskId);
+                  if (found) selectTask(found, true);
+                }}
+              />
+            </>
+            );
+            })()}
             {view === "network" &&
               (() => {
                 const levels = new Map<number, Task[]>();
@@ -1677,132 +1667,34 @@ export default function Planner() {
                         <defs>
                           <marker
                             id="net-arrow"
-                            markerUnits="userSpaceOnUse"
-                            viewBox="0 0 12 12"
-                            markerWidth="12"
-                            markerHeight="12"
-                            refX="1"
-                            refY="6"
+                            markerWidth="8"
+                            markerHeight="8"
+                            refX="7"
+                            refY="4"
                             orient="auto"
                           >
-                            <path d="M1 1 L11 6 L1 11 Z" fill="#64748b" />
-                          </marker>
-                          <marker
-                            id="net-arrow-critical"
-                            markerUnits="userSpaceOnUse"
-                            viewBox="0 0 12 12"
-                            markerWidth="12"
-                            markerHeight="12"
-                            refX="1"
-                            refY="6"
-                            orient="auto"
-                          >
-                            <path d="M1 1 L11 6 L1 11 Z" fill="#dc2626" />
+                            <path d="M0 0 L8 4 L0 8" fill="#475569" />
                           </marker>
                         </defs>
-                        {(() => {
-                          const fromMap = new Map<string, typeof plan.links>();
-                          const toMap = new Map<string, typeof plan.links>();
-                          plan.links.forEach((l) => {
-                            if (positions.has(l.from) && positions.has(l.to)) {
-                              fromMap.set(l.from, [...(fromMap.get(l.from) || []), l]);
-                              toMap.set(l.to, [...(toMap.get(l.to) || []), l]);
-                            }
-                          });
-                          fromMap.forEach((list) =>
-                            list.sort(
-                              (x, y) => positions.get(x.to)!.y - positions.get(y.to)!.y,
-                            ),
+                        {plan.links.map((l) => {
+                          const a = positions.get(l.from),
+                            b = positions.get(l.to);
+                          if (!a || !b) return null;
+                          const critical =
+                            criticalOn &&
+                            metrics.critical.has(l.from) &&
+                            metrics.critical.has(l.to);
+                          return (
+                            <path
+                              key={l.id}
+                              d={`M${a.x + 180} ${a.y + 35} C${a.x + 210} ${a.y + 35},${b.x - 30} ${b.y + 35},${b.x - 5} ${b.y + 35}`}
+                              fill="none"
+                              stroke={critical ? "#dc2626" : "#64748b"}
+                              strokeWidth={critical ? 2.5 : 1.8}
+                              markerEnd="url(#net-arrow)"
+                            />
                           );
-                          toMap.forEach((list) =>
-                            list.sort(
-                              (x, y) => positions.get(x.from)!.y - positions.get(y.from)!.y,
-                            ),
-                          );
-                          const allNodes = [...positions.entries()].map(([id, pos]) => ({
-                            id,
-                            ...pos,
-                          }));
-                          const orderedLinks = plan.links
-                            .filter((link) => positions.has(link.from) && positions.has(link.to))
-                            .sort((left, right) => {
-                              const leftSpan = positions.get(left.to)!.x - positions.get(left.from)!.x;
-                              const rightSpan = positions.get(right.to)!.x - positions.get(right.from)!.x;
-                              return leftSpan - rightSpan;
-                            });
-                          const routedSegments: NetworkSegment[] = [];
-
-                          return orderedLinks.map((l) => {
-                            const a = positions.get(l.from),
-                              b = positions.get(l.to);
-                            if (!a || !b) return null;
-                            const critical =
-                              criticalOn &&
-                              metrics.critical.has(l.from) &&
-                              metrics.critical.has(l.to);
-
-                            const outList = fromMap.get(l.from) || [l];
-                            const inList = toMap.get(l.to) || [l];
-                            const outIdx = outList.indexOf(l);
-                            const inIdx = inList.indexOf(l);
-                            const syOffset =
-                              outList.length > 1
-                                ? (outIdx - (outList.length - 1) / 2) * 14
-                                : 0;
-                            const tyOffset =
-                              inList.length > 1
-                                ? (inIdx - (inList.length - 1) / 2) * 14
-                                : 0;
-
-                            const sx = a.x + 180,
-                              sy = a.y + 35 + syOffset,
-                              tx = b.x,
-                              ty = b.y + 35 + tyOffset,
-                              endX = tx - 14;
-
-                            const obstacles = allNodes.filter(
-                              (p) =>
-                                p.id !== l.from &&
-                                p.id !== l.to &&
-                                p.x > a.x + 50 &&
-                                p.x + 180 < b.x - 20,
-                            );
-
-                            const points = networkLinkPoints(
-                              sx,
-                              sy,
-                              endX,
-                              ty,
-                              obstacles,
-                              routedSegments,
-                            );
-                            for (let i = 1; i < points.length; i++) {
-                              if (
-                                Math.abs(points[i][0] - points[i - 1][0]) +
-                                  Math.abs(points[i][1] - points[i - 1][1]) <
-                                0.1
-                              )
-                                continue;
-                              routedSegments.push({
-                                from: points[i - 1],
-                                to: points[i],
-                              });
-                            }
-                            const d = roundedOrthogonalPath(points);
-
-                            return (
-                              <path
-                                key={l.id}
-                                d={d}
-                                fill="none"
-                                stroke={critical ? "#dc2626" : "#64748b"}
-                                strokeWidth={critical ? 2.4 : 1.8}
-                                strokeLinejoin="round"
-                                markerEnd={`url(#${critical ? "net-arrow-critical" : "net-arrow"})`}
-                              />
-                            );
-                          });
-                        })()}
+                        })}
                         {visible.map((t) => {
                           const p = positions.get(t.id)!;
                           return (
@@ -1857,6 +1749,535 @@ export default function Planner() {
                   </section>
                 );
               })()}
+
+            {/* ═══════════ КАРТА УЧАСТКОВ (ИНТЕРАКТИВНАЯ Ж/Д КАРТА) ═══════════ */}
+            {view === "linear" && (() => {
+              const pkMin = plan.project.pk_start || 10000;
+              const pkMax = plan.project.pk_end || 12000;
+              const pkRange = Math.max(100, pkMax - pkMin);
+              const fmtPk = (m: number) => `${Math.floor(m / 100)}+${String(m % 100).padStart(2, "0")}`;
+
+              type Seg = { idx: number; label: string; sub: string; start: number; end: number };
+              const zoneNames = [
+                "Зона 1 · Подготовка и выемка",
+                "Зона 2 · Земполотно и водоотвод",
+                "Зона 3 · Балласт и укладка ВСП",
+                "Зона 4 · СЦБ, рихтовка и приёмка",
+              ];
+              const segments: Seg[] =
+                mapGranularity === "zones"
+                  ? Array.from({ length: 4 }, (_, i) => {
+                      const step = Math.round(pkRange / 4);
+                      const s = pkMin + i * step;
+                      const e = i === 3 ? pkMax : pkMin + (i + 1) * step;
+                      return { idx: i, label: zoneNames[i], sub: `ПК ${fmtPk(s)} — ${fmtPk(e)}`, start: s, end: e };
+                    })
+                  : (() => {
+                      const step = mapGranularity === "50m" ? 50 : 100;
+                      const count = Math.max(1, Math.round(pkRange / step));
+                      return Array.from({ length: count }, (_, i) => {
+                        const s = pkMin + i * step;
+                        const e = Math.min(pkMax, s + step);
+                        return {
+                          idx: i,
+                          label: `Участок ПК ${fmtPk(s)} — ${fmtPk(e)}`,
+                          sub: `${e - s} м`,
+                          start: s,
+                          end: e,
+                        };
+                      });
+                    })();
+
+              const segData = segments.map((seg) => {
+                const segTasks = tasks.filter(
+                  (t) => (t.pk_start ?? pkMin) < seg.end && (t.pk_end ?? pkMax) > seg.start,
+                );
+                const pct = segTasks.length
+                  ? Math.round(segTasks.reduce((acc, t) => acc + (t.progress_pct || 0), 0) / segTasks.length)
+                  : 0;
+                const segAlerts = (plan.alerts || []).filter((a) =>
+                  segTasks.some((t) => t.id === a.task_id),
+                );
+                const hasCritical = segAlerts.some((a) => a.level === "critical");
+                const hasWarning = segAlerts.some((a) => a.level === "warning");
+                const color = hasCritical
+                  ? "#dc2626"
+                  : pct >= 100
+                    ? "#16a34a"
+                    : pct > 0
+                      ? "#2563eb"
+                      : "#94a3b8";
+                return { ...seg, tasks: segTasks, pct, alerts: segAlerts, hasCritical, hasWarning, color };
+              });
+
+              const safeIdx = Math.min(selectedSegIdx, Math.max(0, segData.length - 1));
+              const activeSeg = segData[safeIdx];
+              const totalProgress = segData.length
+                ? Math.round(segData.reduce((acc, s) => acc + s.pct, 0) / segData.length)
+                : 0;
+
+              // 2-рядная змейка трассы (верх: первая половина трассы слева-направо, низ: вторая половина слева-направо)
+              const half = Math.ceil(segData.length / 2);
+              const topSegs = segData.slice(0, half);
+              const botSegs = segData.slice(half);
+              const svgW = 1120;
+              const padX = 56;
+              const trackW = svgW - padX * 2;
+              const topY = 105;
+              const botY = 265;
+
+              const sectionColors: Record<string, string> = {
+                Подготовка: "#3b82f6",
+                "Земляные работы": "#f59e0b",
+                "Верхнее строение пути": "#10b981",
+                "СЦБ и связь": "#8b5cf6",
+                "Контроль и приёмка": "#ef4444",
+              };
+
+              const updateSegTaskProgress = async (t: Task, nextPct: number) => {
+                const clamped = Math.min(100, Math.max(0, nextPct));
+                try {
+                  const updated = await api(`/projects/${pid}/schedule/tasks/${t.id}/progress`, "POST", {
+                    progress_pct: clamped,
+                  });
+                  applyPlan(updated);
+                  setNotice(`${t.code}: выполнение ${clamped}%`);
+                } catch (e: any) {
+                  setError(e.message);
+                }
+              };
+
+              return (
+                <section className="linear-map-surface">
+                  <div className="linear-map-header">
+                    <MapIcon size={20} />
+                    <div>
+                      <h2>Карта участков ж/д трассы · ПК {fmtPk(pkMin)} — ПК {fmtPk(pkMax)}</h2>
+                      <p>
+                        Интерактивная схема пути с привязкой к пикетажу и процентажем. Общая готовность трассы: <b>{totalProgress}%</b>
+                      </p>
+                    </div>
+                    <div className="map-granularity-switch">
+                      {(
+                        [
+                          ["50m", "По 50 м"],
+                          ["100m", "По 100 м"],
+                          ["zones", "Зонально"],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          className={`ksg-button compact ${mapGranularity === mode ? "active-gran" : ""}`}
+                          onClick={() => {
+                            setMapGranularity(mode);
+                            setSelectedSegIdx(0);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="linear-map-legend">
+                    <span className="legend-chip"><i style={{ background: "#16a34a" }} />Завершён (100%)</span>
+                    <span className="legend-chip"><i style={{ background: "#2563eb" }} />В работе (1–99%)</span>
+                    <span className="legend-chip"><i style={{ background: "#dc2626" }} />Отставание / Алерт</span>
+                    <span className="legend-chip"><i style={{ background: "#94a3b8" }} />Не начат (0%)</span>
+                  </div>
+
+                  <div className="linear-map-scroll">
+                    <svg viewBox={`0 0 ${svgW} 360`} className="railway-map-svg">
+                      <defs>
+                        <pattern id="topo-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+                          <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" strokeWidth="0.7" />
+                        </pattern>
+                      </defs>
+                      {/* Топографическая подложка */}
+                      <rect width={svgW} height={360} fill="#f8fafc" />
+                      <rect width={svgW} height={360} fill="url(#topo-grid)" />
+                      {/* Рельеф / лесополоса / ручей */}
+                      <path d="M 0 55 Q 240 20 520 50 T 1120 40" fill="none" stroke="#cbd5e1" strokeDasharray="5 5" strokeWidth="1.2" />
+                      <path d="M 0 325 Q 320 295 680 330 T 1120 315" fill="none" stroke="#cbd5e1" strokeDasharray="5 5" strokeWidth="1.2" />
+                      {/* Водоток у ПК 106 */}
+                      <path d="M 650 15 C 670 80, 620 140, 655 200" fill="none" stroke="#bae6fd" strokeWidth="10" strokeLinecap="round" />
+                      <text x="670" y="42" fontSize="10" fill="#0284c7" fontWeight="600">Водопропускная труба (ПК 106)</text>
+                      {/* Переезд / Путепровод */}
+                      <rect x="295" y="210" width="26" height="110" rx="3" fill="#e2e8f0" opacity="0.7" />
+                      <text x="308" y="340" textAnchor="middle" fontSize="10" fill="#475569" fontWeight="600">Переезд / Путепровод (ПК 112)</text>
+                      {/* Пост ЭЦ */}
+                      <rect x="970" y="205" width="54" height="24" rx="4" fill="#ede9fe" stroke="#8b5cf6" />
+                      <text x="997" y="221" textAnchor="middle" fontSize="10" fill="#5b21b6" fontWeight="700">Пост ЭЦ</text>
+
+                      {/* Соединительная дуга между верхним и нижним рядом */}
+                      {botSegs.length > 0 && (
+                        <path
+                          d={`M ${padX + trackW} ${topY} C ${svgW - 12} ${topY}, ${svgW - 12} ${(topY + botY) / 2}, ${svgW / 2} ${(topY + botY) / 2} C 12 ${(topY + botY) / 2}, 12 ${botY}, ${padX} ${botY}`}
+                          fill="none"
+                          stroke="#cbd5e1"
+                          strokeWidth="3"
+                          strokeDasharray="6 4"
+                        />
+                      )}
+
+                      {/* Рендер рядов трассы */}
+                      {[
+                        { list: topSegs, y: topY },
+                        { list: botSegs, y: botY },
+                      ].map(({ list, y }) => {
+                        if (!list.length) return null;
+                        const segW = trackW / list.length;
+                        return (
+                          <g key={y}>
+                            {/* Насыпь / балластная призма */}
+                            <rect x={padX - 6} y={y - 16} width={trackW + 12} height={32} rx={6} fill="#e2e8f0" />
+                            {/* Шпалы */}
+                            {Array.from({ length: Math.floor(trackW / 10) }, (_, k) => (
+                              <line
+                                key={k}
+                                x1={padX + k * 10 + 4}
+                                x2={padX + k * 10 + 4}
+                                y1={y - 11}
+                                y2={y + 11}
+                                stroke="#64748b"
+                                strokeWidth="2"
+                              />
+                            ))}
+                            {/* Сегменты пути */}
+                            {list.map((seg, i) => {
+                              const x = padX + i * segW;
+                              const isSelected = seg.idx === safeIdx;
+                              const showLabel = list.length <= 10 || i % 2 === 0;
+                              return (
+                                <g
+                                  key={seg.idx}
+                                  onClick={() => setSelectedSegIdx(seg.idx)}
+                                  style={{ cursor: "pointer" }}
+                                >
+                                  {/* Полоса статуса участка */}
+                                  <rect
+                                    x={x + 1}
+                                    y={y - 15}
+                                    width={Math.max(4, segW - 2)}
+                                    height={30}
+                                    rx={4}
+                                    fill={seg.color}
+                                    opacity={isSelected ? 0.88 : 0.62}
+                                    stroke={isSelected ? "#0f172a" : "#ffffff"}
+                                    strokeWidth={isSelected ? 2.5 : 1}
+                                  />
+                                  {/* Рельсы поверх */}
+                                  <line x1={x} x2={x + segW} y1={y - 5} y2={y - 5} stroke="#ffffff" strokeWidth="1.5" opacity="0.85" />
+                                  <line x1={x} x2={x + segW} y1={y + 5} y2={y + 5} stroke="#ffffff" strokeWidth="1.5" opacity="0.85" />
+                                  {/* Процентаж на участке */}
+                                  {segW >= 24 && (
+                                    <text
+                                      x={x + segW / 2}
+                                      y={y + 3}
+                                      textAnchor="middle"
+                                      fontSize={segW > 45 ? 11 : 9}
+                                      fontWeight="700"
+                                      fill="#ffffff"
+                                    >
+                                      {seg.pct}%
+                                    </text>
+                                  )}
+                                  {/* Пикетный столбик */}
+                                  {showLabel && (
+                                    <text
+                                      x={x + 2}
+                                      y={y - 22}
+                                      fontSize="9"
+                                      fill={isSelected ? "#0f172a" : "#475569"}
+                                      fontWeight={isSelected ? 700 : 500}
+                                    >
+                                      {fmtPk(seg.start)}
+                                    </text>
+                                  )}
+                                  {/* Индикатор алерта */}
+                                  {seg.hasCritical && (
+                                    <circle cx={x + segW - 6} cy={y - 14} r={5} fill="#dc2626" stroke="#ffffff" strokeWidth="1.5" />
+                                  )}
+                                </g>
+                              );
+                            })}
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+
+                  {/* Детали выбранного участка и его локальный график работ */}
+                  {activeSeg && (
+                    <div className="segment-detail-panel">
+                      <div className="segment-detail-head">
+                        <div>
+                          <h3>{activeSeg.label} <small>({activeSeg.sub})</small></h3>
+                          <span>Работ на участке: <b>{activeSeg.tasks.length}</b> · Готовность участка: <b style={{ color: activeSeg.color }}>{activeSeg.pct}%</b></span>
+                        </div>
+                        {activeSeg.alerts.length > 0 && (
+                          <span className="alert-counter critical">
+                            <TriangleAlert size={13} /> {activeSeg.alerts.length} алертов на участке
+                          </span>
+                        )}
+                      </div>
+                      <table className="snap-table">
+                        <thead>
+                          <tr>
+                            <th>Код</th>
+                            <th>Работа</th>
+                            <th>Раздел</th>
+                            <th>Границы ПК</th>
+                            <th>Сроки</th>
+                            <th>Прогресс на участке</th>
+                            <th />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {activeSeg.tasks.map((t) => (
+                            <tr key={t.id}>
+                              <td><b>{t.code}</b></td>
+                              <td>{t.title}</td>
+                              <td>
+                                <span className="legend-chip" style={{ padding: "2px 8px", fontSize: 11 }}>
+                                  <i style={{ background: sectionColors[t.section] || "#64748b" }} />
+                                  {t.section}
+                                </span>
+                              </td>
+                              <td>{fmtPk(t.pk_start || pkMin)}–{fmtPk(t.pk_end || pkMax)}</td>
+                              <td>{dateLabel(t.start_date)} — {dateLabel(t.end_date)}</td>
+                              <td>
+                                <span className="snap-progress-bar">
+                                  <span style={{ width: `${t.progress_pct || 0}%` }} />
+                                </span>
+                                <b>{t.progress_pct || 0}%</b>
+                              </td>
+                              <td className="seg-actions">
+                                {editable && t.progress_pct < 100 && (
+                                  <button
+                                    className="ksg-button compact"
+                                    onClick={() => void updateSegTaskProgress(t, (t.progress_pct || 0) + 10)}
+                                    title="Добавить +10% выполнения"
+                                  >
+                                    +10%
+                                  </button>
+                                )}
+                                <button
+                                  className="ksg-link"
+                                  onClick={() => selectTask(t, true)}
+                                >
+                                  Открыть
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                          {activeSeg.tasks.length === 0 && (
+                            <tr>
+                              <td colSpan={7} style={{ textAlign: "center", color: "#64748b" }}>
+                                На этом участке нет назначенных работ
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
+
+            {/* ═══════════ АЛЕРТЫ ═══════════ */}
+            {view === "alerts" && (() => {
+              const alerts: Alert[] = plan.alerts || [];
+              const criticalAlerts = alerts.filter(a => a.level === 'critical');
+              const warningAlerts = alerts.filter(a => a.level === 'warning');
+              const infoAlerts = alerts.filter(a => a.level === 'info');
+              return (
+                <section className="alerts-page">
+                  <div className="alerts-header">
+                    <Bell size={20} />
+                    <div>
+                      <h2>Центр оповещений</h2>
+                      <p>Автоматические уведомления о просрочках, отставании и расхождениях объёмов</p>
+                    </div>
+                    <div className="alerts-summary">
+                      {criticalAlerts.length > 0 && (
+                        <span className="alert-counter critical">{criticalAlerts.length} критических</span>
+                      )}
+                      {warningAlerts.length > 0 && (
+                        <span className="alert-counter warning">{warningAlerts.length} предупреждений</span>
+                      )}
+                      {alerts.length === 0 && (
+                        <span className="alert-counter ok">Нет активных оповещений</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="alerts-list">
+                    {alerts.length === 0 && (
+                      <div className="ksg-empty">
+                        <Check size={24} />
+                        <span>Все работы идут по графику. Нет активных оповещений.</span>
+                      </div>
+                    )}
+                    {alerts.map(a => (
+                      <div key={a.id} className={`alert-card alert-${a.level}`}>
+                        <div className="alert-icon">
+                          {a.level === 'critical' ? <TriangleAlert size={20} /> :
+                           a.level === 'warning' ? <Bell size={18} /> : <Activity size={18} />}
+                        </div>
+                        <div className="alert-body">
+                          <div className="alert-level">{a.level === 'critical' ? 'КРИТИЧНО' : a.level === 'warning' ? 'ПРЕДУПРЕЖДЕНИЕ' : 'ИНФОРМАЦИЯ'} · {a.kind}</div>
+                          <div className="alert-message">{a.message}</div>
+                          <div className="alert-meta">
+                            Работа: <b>{byId.get(a.task_id)?.code || '—'}</b> · {a.created_at}
+                          </div>
+                        </div>
+                        <button className="ksg-button compact" onClick={() => {
+                          const t = byId.get(a.task_id);
+                          if (t) { selectTask(t, true); setView("gantt"); }
+                        }}>
+                          Перейти
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              );
+            })()}
+
+            {/* ═══════════ ПЛЕЙБЭК ═══════════ */}
+            {view === "playback" && (() => {
+              const viewSnapshot = async (sid: string) => {
+                try {
+                  const snap = await api(`/projects/${pid}/playback/snapshots/${sid}`);
+                  setActiveSnap(snap);
+                } catch {}
+              };
+              const autoPlay = () => {
+                if (snapshots.length < 2) return;
+                clearInterval(playRef.current);
+                setPlaying(true);
+                let idx = 0;
+                playRef.current = setInterval(async () => {
+                  if (idx >= snapshots.length) {
+                    clearInterval(playRef.current);
+                    setPlaying(false);
+                    return;
+                  }
+                  await viewSnapshot(snapshots[idx].id);
+                  idx++;
+                }, 1500);
+              };
+              return (
+                <section className="playback-page">
+                  <div className="playback-header">
+                    <History size={20} />
+                    <div>
+                      <h2>Плейбэк изменений графика</h2>
+                      <p>Воспроизведение истории изменений. Каждое действие создаёт снимок состояния всех работ.</p>
+                    </div>
+                    <div className="playback-controls">
+                      <button className="ksg-button" onClick={loadSnapshots}><RefreshCw size={15} /> Обновить</button>
+                      <button className="ksg-primary" onClick={autoPlay} disabled={playing || snapshots.length < 2}>
+                        <Play size={15} /> {playing ? 'Воспроизведение…' : 'Воспроизвести'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="playback-timeline">
+                    {snapshots.map((s, i) => (
+                      <button key={s.id} className={`snap-dot ${activeSnap?.id === s.id ? 'active' : ''}`}
+                        title={`${s.action} · ${new Date(s.timestamp * 1000).toLocaleTimeString('ru-RU')}`}
+                        onClick={() => viewSnapshot(s.id)}>
+                        <span className="snap-idx">{i + 1}</span>
+                      </button>
+                    ))}
+                    {snapshots.length === 0 && <span className="ksg-empty">Снимков пока нет — начните работать с графиком</span>}
+                  </div>
+                  {activeSnap && (
+                    <div className="playback-snapshot">
+                      <div className="snap-meta">
+                        <b>Снимок #{activeSnap.id}</b> · {activeSnap.action} · {new Date(activeSnap.timestamp * 1000).toLocaleString('ru-RU')}
+                      </div>
+                      <table className="snap-table">
+                        <thead>
+                          <tr><th>Код</th><th>Работа</th><th>ПК</th><th>Начало</th><th>Дней</th><th>Прогресс</th></tr>
+                        </thead>
+                        <tbody>
+                          {(activeSnap.tasks || []).map((t: any) => (
+                            <tr key={t.id}>
+                              <td><b>{t.code}</b></td>
+                              <td>{t.title}</td>
+                              <td>{((t.pk_start||0)/100).toFixed(0)}–{((t.pk_end||0)/100).toFixed(0)}</td>
+                              <td>{t.start_date}</td>
+                              <td>{t.duration_days}</td>
+                              <td>
+                                <span className="snap-progress-bar">
+                                  <span style={{width: `${t.progress_pct || 0}%`}} />
+                                </span>
+                                {t.progress_pct || 0}%
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
+
+            {/* ═══════════ МОДУЛИ ═══════════ */}
+            {view === "modules" && (() => {
+              const mods: ProjectModule[] = plan.modules || [];
+              const toggleModule = async (modId: string) => {
+                try {
+                  await api(`/projects/${pid}/modules/${modId}/toggle`, "POST");
+                  const data = await api(`/projects/${pid}/schedule`);
+                  applyPlan(data);
+                } catch (e: any) { setError(e.message); }
+              };
+              const kindIcons: Record<string, any> = {
+                ksg: CalendarDays, cv: Activity, gnss: MapIcon,
+                telemetry: Square, reports: Download, custom: Plug,
+              };
+              return (
+                <section className="modules-page">
+                  <div className="modules-header">
+                    <Plug size={20} />
+                    <div>
+                      <h2>Модули КСГ-платформы</h2>
+                      <p>Подключаемые модули ERP-системы стройконтроля. Включайте и отключайте функциональные блоки без остановки ядра.</p>
+                    </div>
+                  </div>
+                  <div className="modules-grid">
+                    {mods.map(m => {
+                      const Icon = kindIcons[m.kind] || Plug;
+                      return (
+                        <div key={m.id} className={`module-card ${m.enabled ? 'enabled' : 'disabled'}`}>
+                          <div className="module-icon"><Icon size={28} /></div>
+                          <div className="module-info">
+                            <h3>{m.name}</h3>
+                            <span className={`module-status status-${m.status}`}>
+                              {m.status === 'active' ? '● Активен' : m.status === 'error' ? '● Ошибка' : '○ Ожидание'}
+                            </span>
+                            <span className="module-kind">{m.kind.toUpperCase()}</span>
+                          </div>
+                          <button className={`module-toggle ${m.enabled ? 'on' : 'off'}`}
+                            onClick={() => toggleModule(m.id)}>
+                            {m.enabled ? 'Отключить' : 'Подключить'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="modules-footer">
+                    <Layers size={15} />
+                    <span>Модульная архитектура позволяет подключать CV, GNSS, телеметрию и отчётность к единому ядру КСГ без изменения кода.</span>
+                  </div>
+                </section>
+              );
+            })()}
+
             {view === "recorder" && (
               <section className="recorder-page">
                 <div className="recorder-intro">
@@ -1914,10 +2335,10 @@ export default function Planner() {
                 <div className="recording-explainer">
                   <ShieldCheck size={18} />
                   <p>
-                    Записываются действия только внутри КСГ: создание работ,
-                    сроки, статус, объём, пикетаж, ответственные и связи. Для
-                    изменений сохраняются пользователь, время и состояние до
-                    и после. Пароли и действия в других приложениях не собираются.
+                    Записываются действия только внутри КСГ: создание и правка
+                    работ, перенос полос, изменение связей, поиск, масштаб и
+                    прокрутка. Пароли и действия в других приложениях не
+                    собираются.
                   </p>
                 </div>
                 <div className="trace-table-scroll">
@@ -1939,13 +2360,10 @@ export default function Planner() {
                           <td>
                             {new Date(
                               e.client_at || e.received_at,
-                            ).toLocaleString("ru-RU", {
-                              dateStyle: "short",
-                              timeStyle: "medium",
-                            })}
+                            ).toLocaleTimeString("ru-RU")}
                           </td>
                           <td>
-                            <b>{eventLabel(e)}</b>
+                            <b>{names[e.kind] || e.kind}</b>
                             <small>{e.kind}</small>
                           </td>
                           <td>
@@ -1954,7 +2372,13 @@ export default function Planner() {
                             </span>
                           </td>
                           <td>
-                            {eventSummary(e)}
+                            {e.payload.code ||
+                              e.payload.target ||
+                              e.payload.kind ||
+                              e.payload.operation ||
+                              e.payload.field ||
+                              e.result.error ||
+                              "—"}
                             {e.result.ok === true && (
                               <span className="success-word"> · успешно</span>
                             )}
@@ -1980,8 +2404,7 @@ export default function Planner() {
                 <div className="trace-foot">
                   <span>
                     Показано {events.length} из {eventCount}. В выгрузку входят
-                    все события выбранной сессии. Новые события сверху,
-                    обновление каждые 5 секунд.
+                    все события выбранной сессии.
                   </span>
                   <span>Формат: aksg.behavior.v1</span>
                 </div>
@@ -2021,28 +2444,16 @@ export default function Planner() {
                 {
                   code: editor.code,
                   title: editor.title,
-                  section: editor.section,
-                  contractor_id: editor.contractor_id || null,
-                  responsible_id: editor.responsible_id || null,
-                  linear: !!editor.linear,
-                  axis_id: editor.linear ? editor.axis_id || null : null,
-                  start_m: editor.linear && editor.start_m !== "" && editor.start_m != null
-                    ? Number(editor.start_m)
-                    : null,
-                  end_m: editor.linear && editor.end_m !== "" && editor.end_m != null
-                    ? Number(editor.end_m)
-                    : null,
-                  location: editor.linear ? "" : editor.location,
+                  section: editor.section || "Прочие",
                   start_date: editor.start_date,
                   duration_days: Number(editor.duration_days),
-                  actual_start: editor.actual_start || null,
-                  actual_end: editor.actual_end || null,
-                  unit: editor.unit,
-                  planned: String(editor.planned),
-                  status: editor.status,
-                  reason: editor.reason || "",
                   predecessor_ids: editor.predecessor_ids,
                   version: editor.version,
+                  pk_start: Number(editor.pk_start ?? 10000),
+                  pk_end: Number(editor.pk_end ?? 10100),
+                  progress_pct: Number(editor.progress_pct ?? 0),
+                  unit: editor.unit || "м",
+                  volume: Number(editor.volume ?? 0),
                 },
                 original,
               );
@@ -2059,18 +2470,6 @@ export default function Planner() {
                 required
                 maxLength={250}
                 placeholder="Например, укладка рельсошпальной решётки"
-                disabled={!editable}
-              />
-            </label>
-            <label>
-              Раздел КСГ
-              <input
-                name="section"
-                value={editor.section}
-                onChange={(e) => setEditor({ ...editor, section: e.target.value })}
-                required
-                maxLength={200}
-                placeholder="Например, земляное полотно"
                 disabled={!editable}
               />
             </label>
@@ -2132,212 +2531,96 @@ export default function Planner() {
                   : "—"}
               </b>
             </div>
+            <label>Предшествующие работы</label>
             <div className="editor-grid">
+              <label>
+                Секция
+                <select
+                  name="section"
+                  value={editor.section || "Прочие"}
+                  onChange={(e) =>
+                    setEditor({ ...editor, section: e.target.value })
+                  }
+                  disabled={!editable}
+                >
+                  {["Подготовка", "Земляные работы", "Верхнее строение пути", "СЦБ и связь", "Контроль и приёмка", "Прочие"].map(s => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Прогресс, %
+                <input
+                  name="progress_pct"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={editor.progress_pct ?? 0}
+                  onChange={(e) =>
+                    setEditor({ ...editor, progress_pct: e.target.value })
+                  }
+                  disabled={!editable}
+                />
+              </label>
+            </div>
+            <div className="editor-grid">
+              <label>
+                ПК начала
+                <input
+                  name="pk_start"
+                  type="number"
+                  min={0}
+                  step={100}
+                  value={editor.pk_start ?? 10000}
+                  onChange={(e) =>
+                    setEditor({ ...editor, pk_start: e.target.value })
+                  }
+                  disabled={!editable}
+                />
+              </label>
+              <label>
+                ПК конца
+                <input
+                  name="pk_end"
+                  type="number"
+                  min={0}
+                  step={100}
+                  value={editor.pk_end ?? 10100}
+                  onChange={(e) =>
+                    setEditor({ ...editor, pk_end: e.target.value })
+                  }
+                  disabled={!editable}
+                />
+              </label>
+            </div>
+            <div className="editor-grid">
+              <label>
+                Ед. измерения
+                <input
+                  name="unit"
+                  value={editor.unit ?? "м"}
+                  onChange={(e) =>
+                    setEditor({ ...editor, unit: e.target.value })
+                  }
+                  disabled={!editable}
+                  maxLength={10}
+                />
+              </label>
               <label>
                 Плановый объём
                 <input
-                  name="planned"
+                  name="volume"
                   type="number"
-                  min="0.001"
-                  max="99999999999.999"
-                  step="0.001"
-                  value={editor.planned}
-                  onChange={(e) => setEditor({ ...editor, planned: e.target.value })}
-                  required
-                  disabled={!editable}
-                />
-              </label>
-              <label>
-                Единица
-                <select
-                  name="unit"
-                  value={editor.unit}
-                  onChange={(e) => setEditor({ ...editor, unit: e.target.value })}
-                  disabled={!editable}
-                >
-                  {units.map((unit) => <option key={unit} value={unit}>{unit}</option>)}
-                </select>
-              </label>
-            </div>
-            <label>
-              Статус
-              <select
-                name="status"
-                value={editor.status}
-                onChange={(e) => {
-                  const status = e.target.value;
-                  setEditor({
-                    ...editor,
-                    status,
-                    actual_start: status === "planned" ? null : editor.actual_start,
-                    actual_end: status === "completed" ? editor.actual_end : null,
-                  });
-                }}
-                disabled={!editable}
-              >
-                {statusOptions.map((status) => (
-                  <option key={status.value} value={status.value}>{status.label}</option>
-                ))}
-              </select>
-            </label>
-            <div className="editor-grid">
-              <label>
-                Подрядчик
-                <select
-                  name="contractor_id"
-                  value={editor.contractor_id || ""}
-                  onChange={(e) => setEditor({ ...editor, contractor_id: e.target.value })}
-                  disabled={!editable || plan?.options.contractors.length === 0}
-                >
-                  <option value="">Основной подрядчик</option>
-                  {plan?.options.contractors.map((item) => (
-                    <option key={item.id} value={item.id}>{item.name}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Ответственный
-                <select
-                  name="responsible_id"
-                  value={editor.responsible_id || ""}
-                  onChange={(e) => setEditor({ ...editor, responsible_id: e.target.value })}
-                  required
-                  disabled={!editable}
-                >
-                  {plan?.options.responsibles.map((item) => (
-                    <option key={item.id} value={item.id}>{item.name}</option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <label className="linear-toggle">
-              <input
-                name="linear"
-                type="checkbox"
-                checked={!!editor.linear}
-                disabled={!editable || plan?.options.axes.length === 0}
-                onChange={(e) => {
-                  const linear = e.target.checked;
-                  const axis = plan?.options.axes.find((item) => item.id === editor.axis_id) || plan?.options.axes[0];
-                  setEditor({
-                    ...editor,
-                    linear,
-                    axis_id: linear ? axis?.id || null : null,
-                    start_m: linear ? axis?.start_m ?? null : null,
-                    end_m: linear ? Math.min((axis?.start_m || 0) + 100, axis?.end_m || 100) : null,
-                  });
-                }}
-              />
-              <span>Линейная работа с пикетажем</span>
-            </label>
-            {editor.linear ? (
-              <>
-                <label>
-                  Ось / путь
-                  <select
-                    name="axis_id"
-                    value={editor.axis_id || ""}
-                    onChange={(e) => {
-                      const axis = plan?.options.axes.find((item) => item.id === e.target.value);
-                      setEditor({
-                        ...editor,
-                        axis_id: e.target.value || null,
-                        start_m: axis?.start_m ?? null,
-                        end_m: axis ? Math.min(axis.start_m + 100, axis.end_m) : null,
-                      });
-                    }}
-                    required
-                    disabled={!editable}
-                  >
-                    {plan?.options.axes.map((axis) => (
-                      <option key={axis.id} value={axis.id}>{axis.name} · путь {axis.path}</option>
-                    ))}
-                  </select>
-                </label>
-                <div className="editor-grid">
-                  <label>
-                    Начальный пикет, м
-                    <input
-                      name="start_m"
-                      type="number"
-                      min={plan?.options.axes.find((axis) => axis.id === editor.axis_id)?.start_m ?? 0}
-                      max={plan?.options.axes.find((axis) => axis.id === editor.axis_id)?.end_m}
-                      step={1}
-                      value={editor.start_m ?? ""}
-                      onChange={(e) => setEditor({ ...editor, start_m: e.target.value })}
-                      required
-                      disabled={!editable}
-                    />
-                  </label>
-                  <label>
-                    Конечный пикет, м
-                    <input
-                      name="end_m"
-                      type="number"
-                      min={editor.start_m ?? 0}
-                      max={plan?.options.axes.find((axis) => axis.id === editor.axis_id)?.end_m}
-                      step={1}
-                      value={editor.end_m ?? ""}
-                      onChange={(e) => setEditor({ ...editor, end_m: e.target.value })}
-                      required
-                      disabled={!editable}
-                    />
-                  </label>
-                </div>
-              </>
-            ) : (
-              <label>
-                Место выполнения
-                <input
-                  name="location"
-                  value={editor.location}
-                  onChange={(e) => setEditor({ ...editor, location: e.target.value })}
-                  required
-                  maxLength={500}
-                  placeholder="Площадка, сооружение или участок"
-                  disabled={!editable}
-                />
-              </label>
-            )}
-            <div className="editor-grid">
-              <label>
-                Фактическое начало
-                <input
-                  name="actual_start"
-                  type="date"
-                  value={editor.actual_start || ""}
-                  onChange={(e) => setEditor({ ...editor, actual_start: e.target.value || null })}
-                  required={editor.status === "in_progress" || editor.status === "completed"}
-                  disabled={!editable}
-                />
-              </label>
-              <label>
-                Фактическое окончание
-                <input
-                  name="actual_end"
-                  type="date"
-                  value={editor.actual_end || ""}
-                  onChange={(e) => setEditor({ ...editor, actual_end: e.target.value || null })}
-                  required={editor.status === "completed"}
+                  min={0}
+                  value={editor.volume ?? 0}
+                  onChange={(e) =>
+                    setEditor({ ...editor, volume: e.target.value })
+                  }
                   disabled={!editable}
                 />
               </label>
             </div>
-            {((editor.id && byId.get(editor.id)?.status === "completed" && editor.status !== "completed") ||
-              (editor.status === "in_progress" && editor.predecessor_ids.some((id: string) => byId.get(id)?.status !== "completed"))) && (
-              <label>
-                Причина отклонения от графика
-                <textarea
-                  name="reason"
-                  value={editor.reason || ""}
-                  onChange={(e) => setEditor({ ...editor, reason: e.target.value })}
-                  maxLength={1000}
-                  required
-                  disabled={!editable}
-                />
-              </label>
-            )}
-            <label>Предшествующие работы</label>
             <div className="predecessor-list">
               {tasks
                 .filter((t) => t.id !== editor.id)
@@ -2397,7 +2680,6 @@ export default function Planner() {
             )}
             <p className="editor-help">
               Связь «окончание → начало». Сроки считаются в календарных днях.
-              Для завершения нужны фактические даты и принятый плановый объём.
               Все изменения записываются.
             </p>
           </form>
@@ -2422,7 +2704,9 @@ export default function Planner() {
                   ? "Связать работы"
                   : popup.kind === "calculate"
                     ? "Рассчитать график по связям"
-                    : "Новый график"}
+                    : popup.kind === "module"
+                      ? "Новый модуль КСГ"
+                      : "Новый график"}
               </h2>
               <button
                 className="ksg-icon"
@@ -2465,6 +2749,37 @@ export default function Planner() {
                       ),
                     },
                   );
+                } else if (popup.kind === "module") {
+                  setBusy(true);
+                  const mode = popup.source_mode || "url";
+                  const descParts = [
+                    mode === "file"
+                      ? `Файл: ${popup.file_name || "manifest.json"}`
+                      : mode === "catalog"
+                        ? `Модификация: ${popup.catalog_id || popup.name}`
+                        : `Связь: ${popup.endpoint || "не указана"} (${popup.protocol || "REST"})`,
+                    popup.description,
+                  ].filter(Boolean);
+                  api(`/projects/${pid}/modules`, "POST", {
+                    name: popup.name,
+                    kind: popup.module_kind || "custom",
+                    description: descParts.join(" · "),
+                    config: {
+                      source_mode: mode,
+                      endpoint: popup.endpoint || "",
+                      protocol: popup.protocol || "REST",
+                      file_name: popup.file_name || "",
+                    },
+                  })
+                    .then(() => api(`/projects/${pid}/schedule`))
+                    .then((data) => {
+                      applyPlan(data);
+                      setPopup(null);
+                      setView("modules");
+                      setNotice("Модуль установлен и подключён");
+                    })
+                    .catch((err) => setError((err as Error).message))
+                    .finally(() => setBusy(false));
                 } else {
                   void mutate(
                     "project.create",
@@ -2520,6 +2835,156 @@ export default function Planner() {
                     </select>
                   </label>
                 </>
+              ) : popup.kind === "module" ? (
+                <>
+                  <label>
+                    Способ установки / модификации
+                    <select
+                      name="source_mode"
+                      value={popup.source_mode || "url"}
+                      onChange={(e) =>
+                        setPopup({ ...popup, source_mode: e.target.value })
+                      }
+                    >
+                      <option value="url">Связь по URL / API / RTSP (внешний сервис)</option>
+                      <option value="file">Загрузить файл модуля (.json / .zip / .wasm)</option>
+                      <option value="catalog">Установить готовую модификацию КСГ</option>
+                    </select>
+                  </label>
+
+                  {(popup.source_mode || "url") === "catalog" && (
+                    <label>
+                      Выберите модификацию
+                      <select
+                        name="catalog_preset"
+                        value={popup.catalog_id || ""}
+                        onChange={(e) => {
+                          const presets: Record<string, { name: string; kind: string; endpoint: string; protocol: string }> = {
+                            cameras: { name: "Видеонаблюдение RTSP (Камеры)", kind: "cv", endpoint: "rtsp://cameras.local:554/stream1", protocol: "RTSP" },
+                            erp1c: { name: "1С:ERP / Сметы (КС-2, КС-3)", kind: "reports", endpoint: "https://erp.local/api/ksg", protocol: "REST" },
+                            bim: { name: "BIM / IFC-модель участка", kind: "custom", endpoint: "https://bim.local/ifc/pk100-120", protocol: "REST" },
+                            meteo: { name: "Датчики грунта и погоды (MQTT)", kind: "telemetry", endpoint: "mqtt://sensors.local:1883/track", protocol: "MQTT" },
+                          };
+                          const p = presets[e.target.value];
+                          if (p) {
+                            setPopup({
+                              ...popup,
+                              catalog_id: e.target.value,
+                              name: p.name,
+                              module_kind: p.kind,
+                              endpoint: p.endpoint,
+                              protocol: p.protocol,
+                            });
+                          }
+                        }}
+                      >
+                        <option value="">— Выберите из списка —</option>
+                        <option value="cameras">Видеонаблюдение RTSP (Камеры)</option>
+                        <option value="erp1c">1С:ERP / Сметы (КС-2, КС-3)</option>
+                        <option value="bim">BIM / IFC-модель участка</option>
+                        <option value="meteo">Датчики грунта и погоды (MQTT)</option>
+                      </select>
+                    </label>
+                  )}
+
+                  {(popup.source_mode || "url") === "file" && (
+                    <label>
+                      Файл пакета модуля
+                      <input
+                        type="file"
+                        accept=".json,.zip,.wasm,.js,.py"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          const cleanName = f.name.replace(/\.[^.]+$/, "");
+                          setPopup({
+                            ...popup,
+                            file_name: f.name,
+                            name: popup.name || cleanName,
+                          });
+                        }}
+                      />
+                      {popup.file_name && (
+                        <small style={{ color: "#16a34a" }}>
+                          Выбран файл: {popup.file_name}
+                        </small>
+                      )}
+                    </label>
+                  )}
+
+                  {(popup.source_mode || "url") === "url" && (
+                    <>
+                      <label>
+                        Ссылка / адрес подключения (URL, RTSP, WebSocket)
+                        <input
+                          name="module_endpoint"
+                          placeholder="https://... или rtsp://192.168.1.50:554/stream"
+                          value={popup.endpoint || ""}
+                          onChange={(e) =>
+                            setPopup({ ...popup, endpoint: e.target.value })
+                          }
+                          required
+                        />
+                      </label>
+                      <label>
+                        Протокол связи
+                        <select
+                          name="module_protocol"
+                          value={popup.protocol || "REST"}
+                          onChange={(e) =>
+                            setPopup({ ...popup, protocol: e.target.value })
+                          }
+                        >
+                          <option value="REST">REST API / JSON</option>
+                          <option value="RTSP">RTSP (Видеопоток / Камеры)</option>
+                          <option value="WebSocket">WebSocket (Онлайн-события)</option>
+                          <option value="MQTT">MQTT (Телеметрия / Датчики)</option>
+                          <option value="Webhook">Webhook (Входящие уведомления)</option>
+                        </select>
+                      </label>
+                    </>
+                  )}
+
+                  <label>
+                    Название модуля
+                    <input
+                      name="module_name"
+                      placeholder="Например, Камеры ПК 105–110"
+                      value={popup.name}
+                      onChange={(e) =>
+                        setPopup({ ...popup, name: e.target.value })
+                      }
+                      required
+                    />
+                  </label>
+                  <label>
+                    Категория модуля
+                    <select
+                      name="module_kind"
+                      value={popup.module_kind || "custom"}
+                      onChange={(e) =>
+                        setPopup({ ...popup, module_kind: e.target.value })
+                      }
+                    >
+                      <option value="cv">Компьютерное зрение / Камеры (CV)</option>
+                      <option value="gnss">GNSS-трекинг техники</option>
+                      <option value="telemetry">Телеметрия и датчики</option>
+                      <option value="reports">Отчётность и акты (КС-2/КС-3)</option>
+                      <option value="custom">Пользовательская модификация / ERP</option>
+                    </select>
+                  </label>
+                  <label>
+                    Комментарий / ключ доступа (опционально)
+                    <input
+                      name="module_desc"
+                      placeholder="Токен, порт или заметка"
+                      value={popup.description || ""}
+                      onChange={(e) =>
+                        setPopup({ ...popup, description: e.target.value })
+                      }
+                    />
+                  </label>
+                </>
               ) : (
                 <>
                   {popup.kind === "project" && (
@@ -2567,7 +3032,9 @@ export default function Planner() {
                     ? "Создать связь"
                     : popup.kind === "calculate"
                       ? "Рассчитать сроки"
-                      : "Создать график"}
+                      : popup.kind === "module"
+                        ? "Подключить модуль"
+                        : "Создать график"}
               </button>
             </form>
           </section>
@@ -2583,16 +3050,11 @@ export default function Planner() {
           >
             <div className="editor-heading">
               <div>
-                <h2>{eventLabel(detail)}</h2>
+                <h2>{names[detail.kind] || detail.kind}</h2>
                 <small>
                   {detail.origin === "server"
                     ? "Подтверждено сервером"
                     : "Событие интерфейса"}{" "}
-                  · пользователь {detail.user_id || user?.id || "—"}{" "}
-                  · {new Date(detail.client_at || detail.received_at).toLocaleString("ru-RU", {
-                    dateStyle: "short",
-                    timeStyle: "medium",
-                  })}{" "}
                   · {detail.id}
                 </small>
               </div>
