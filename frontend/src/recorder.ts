@@ -1,4 +1,5 @@
 /** Durable per-event outbox. Only KSG semantics; no passwords, raw typing or screen capture. */
+import { graphPath } from "./api";
 type Json = Record<string, unknown>;
 export interface TraceEvent {
   id: string;
@@ -92,9 +93,10 @@ export class Recorder {
     public user: string,
     public observe: () => Json,
     private onStatus: (s: Status) => void,
+    public graphId: string | null = null,
   ) {
     this.mode = "human";
-    const key = `ksg-session:${user}:${project}:${this.mode}`;
+    const key = this.sessionKey();
     let prior: { id: string; seq: number } | null = null;
     try {
       prior = JSON.parse(sessionStorage.getItem(key) || "null");
@@ -103,6 +105,10 @@ export class Recorder {
     }
     this.id = prior?.id || crypto.randomUUID();
     this.seq = prior?.seq || 0;
+  }
+  private sessionKey() {
+    const suffix = this.graphId ? `:${this.graphId}` : "";
+    return `ksg-session:${this.user}:${this.project}:${this.mode}${suffix}`;
   }
   private notify() {
     this.onStatus({
@@ -116,7 +122,7 @@ export class Recorder {
   }
   async start() {
     try {
-      await post(`/projects/${this.project}/recorder/sessions`, {
+      await post(graphPath(`/projects/${this.project}/recorder/sessions`, this.graphId), {
         id: this.id,
         mode: this.mode,
         label: "Рабочая сессия",
@@ -163,7 +169,7 @@ export class Recorder {
     };
     try {
       sessionStorage.setItem(
-        `ksg-session:${this.user}:${this.project}:${this.mode}`,
+        this.sessionKey(),
         JSON.stringify({ id: this.id, seq: this.seq }),
       );
       await store({

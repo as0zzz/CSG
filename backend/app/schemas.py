@@ -54,6 +54,8 @@ class WorkInput(Input):
 class DependencyInput(Input):
     predecessor: str
     successor: str
+    kind: Literal['FS', 'SS', 'FF', 'SF'] = 'FS'
+    lag_days: int = Field(default=0, ge=-3650, le=3650, strict=True)
 
 
 class MaterialLink(Input):

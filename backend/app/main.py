@@ -60,6 +60,28 @@ async def lifespan(app):
 app = FastAPI(title='АКСГ · API демонстрационного прототипа', version='1.0.0', lifespan=lifespan)
 from .planner import router as planner_router
 app.include_router(planner_router)
+from .project_modules import router as project_modules_router
+app.include_router(project_modules_router)
+from .schedule_registry import router as schedule_registry_router
+app.include_router(schedule_registry_router)
+from .work_structure import router as work_structure_router
+app.include_router(work_structure_router)
+from .project_calendars import resolve_calendar, router as project_calendars_router, working_calendar
+app.include_router(project_calendars_router)
+from .resources import router as resources_router
+app.include_router(resources_router)
+from .baselines import router as baselines_router
+app.include_router(baselines_router)
+from .financials import router as financials_router
+app.include_router(financials_router)
+from .schedule_history import router as schedule_history_router
+app.include_router(schedule_history_router)
+from .custom_fields import router as custom_fields_router
+app.include_router(custom_fields_router)
+from .layouts import router as layouts_router
+app.include_router(layouts_router)
+from .exchange import router as exchange_router
+app.include_router(exchange_router)
 
 
 @app.middleware('http')
@@ -138,6 +160,8 @@ def project_update(pid: str, data: ProjectInput, db: DBSession = Depends(session
         fail('Некорректные даты проекта')
     obj = db.get(Project, pid)
     before = dump(obj)
+    if obj.start_date != data.start_date:
+        obj.calculation_start = None
     for k, v in data.model_dump().items():
         setattr(obj, k, v)
     event(db, user, pid, 'Изменён проект', obj, before)
@@ -175,7 +199,7 @@ def works(pid: str, q: str = '', status: str = '', axis_id: str = '', responsibl
           start_m: int | None = None, end_m: int | None = None, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=300),
           sort: str = 'code', db: DBSession = Depends(session), user=Depends(current)):
     member = membership(db, user, pid)
-    query = select(Work).where(Work.project_id == pid, Work.archived == False)
+    query = select(Work).where(Work.project_id == pid, Work.graph_id.is_(None), Work.archived == False)
     if contractor_only(member):
         query = query.where(Work.contractor_id == member.contractor_id)
     if q:
@@ -215,6 +239,15 @@ def update_work(pid: str, wid: str, data: WorkInput, db: DBSession = Depends(ses
         fail('Работа уже изменена. Обновите данные перед сохранением', 409)
     validate_work(db, pid, data, amount(db, wid), obj)
     before = dump(obj)
+    if obj.planned_duration_days is not None and (obj.start_date, obj.end_date) != (data.start_date, data.end_date):
+        calendar = working_calendar(resolve_calendar(db, pid, obj.calendar_id))
+        first, last = data.start_date.toordinal(), data.end_date.toordinal()
+        if not calendar.is_open(first) or not calendar.is_open(last):
+            fail('Начало и окончание должны приходиться на рабочие дни')
+        if obj.planned_duration_days == 0 and first != last:
+            fail('У вехи начало и окончание должны совпадать')
+        if obj.planned_duration_days > 0:
+            obj.planned_duration_days = calendar.count(first, last)
     for key, value in data.model_dump(exclude={'reason', 'version'}).items():
         setattr(obj, key, value)
     obj.version += 1
@@ -239,6 +272,7 @@ def dependency_delete(pid: str, did: str, db: DBSession = Depends(session), user
     membership(db, user, pid, ['Planner'])
     db.scalar(select(Project).where(Project.id == pid).with_for_update())
     obj = scoped(db, Dependency, did, pid)
+    access_work(db, user, pid, obj.predecessor)
     event(db, user, pid, 'Удалена зависимость', obj, dump(obj))
     db.delete(obj)
     db.commit()
@@ -499,7 +533,7 @@ def archive_media(pid: str, mid: str, db: DBSession = Depends(session), user=Dep
 @app.get('/api/projects/{pid}/state')
 def state(pid: str, offset: int = Query(0, ge=0), limit: int = Query(300, ge=1, le=300), db: DBSession = Depends(session), user=Depends(current)):
     member = membership(db, user, pid)
-    all_works = list(db.scalars(select(Work).where(Work.project_id == pid)))
+    all_works = list(db.scalars(select(Work).where(Work.project_id == pid, Work.graph_id.is_(None))))
     if contractor_only(member):
         all_works = [w for w in all_works if w.contractor_id == member.contractor_id]
     ids = {w.id for w in all_works}

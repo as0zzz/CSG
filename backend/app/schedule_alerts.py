@@ -3,6 +3,8 @@ from datetime import date
 from decimal import Decimal
 from hashlib import sha256
 
+from .cpm import link_violation
+
 # Calendar-day linear progress is an estimate, not an approved daily plan.
 DELAY_THRESHOLD_PP = Decimal("10")
 LEVEL_ORDER = {"critical": 0, "warning": 1, "info": 2}
@@ -68,15 +70,14 @@ def build_alerts(project_id, tasks, links, as_of: date):
         task = by_id.get(link["to"])
         if previous is None or task is None:
             continue
-        if task["start_date"] <= previous["end_date"]:
-            add(task, "conflict", "planned_fs_overlap", "critical",
-                f'{task["code"]}: плановое начало не позже окончания предшественника {previous["code"]}',
-                previous["id"])
-        actual_start = task.get("actual_start")
-        previous_end = previous.get("actual_end")
-        if actual_start and (not previous_end or actual_start <= previous_end):
-            add(task, "conflict", "actual_fs_violation", "warning",
-                f'{task["code"]}: фактическое начало не подтверждает соблюдение связи с {previous["code"]}',
-                previous["id"])
+        kind = link.get("kind", "FS")
+        lag = link.get("lag_days", 0)
+        edge = f'{kind} {lag:+d} дн. с работой {previous["code"]}'
+        if link_violation(link, previous, task):
+            rule = "planned_fs_overlap" if kind == "FS" else f"planned_{kind.lower()}_violation"
+            add(task, "conflict", rule, "critical", f'{task["code"]}: нарушена плановая связь {edge}', previous["id"])
+        if link_violation(link, previous, task, actual=True):
+            add(task, "conflict", f"actual_{kind.lower()}_violation", "warning",
+                f'{task["code"]}: фактические даты не подтверждают связь {edge}', previous["id"])
 
     return sorted(alerts, key=lambda a: (LEVEL_ORDER[a["level"]], by_id[a["task_id"]]["code"], a["rule"], a["id"]))

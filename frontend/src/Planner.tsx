@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowLeft,
@@ -8,25 +8,44 @@ import {
   Check,
   ChevronDown,
   Download,
+  FolderOpen,
   GitBranch,
+  GitCompare,
   GripVertical,
   History,
-  Layers,
   Link2,
+  ListTree,
   LogOut,
   Map as MapIcon,
   Percent,
-  Play,
   Plug,
   Plus,
   RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Users,
+  Wallet,
   Search,
   ShieldCheck,
   Square,
   TriangleAlert,
   X,
 } from "lucide-react";
-import { api } from "./api";
+import { api, graphPath } from "./api";
+import AlertHistory from "./AlertHistory";
+import Playback from "./Playback";
+import ScheduleRegistry, { RegistryEntry } from "./ScheduleRegistry";
+import WorkBreakdown from "./WorkBreakdown";
+import ProjectCalendars from "./ProjectCalendars";
+import ResourceDirectory from "./ResourceDirectory";
+import ResourceAssignments from "./ResourceAssignments";
+import Baselines from "./Baselines";
+import CustomFields, { CustomFieldItem } from "./CustomFields";
+import ScheduleExchange from "./ScheduleExchange";
+import ScheduleHistory from "./ScheduleHistory";
+import FinancialAnalysis from "./FinancialAnalysis";
+import type { ResourceAssignment } from "./resourceTypes";
+import { activeWbsRows } from "./wbs";
 import { Recorder } from "./recorder";
 import {
   fmtMoneyShort,
@@ -43,15 +62,23 @@ import {
 } from "./SpiderDetails";
 import {
   Alert,
+  AlertEvaluation,
   analyze,
+  CONSTRAINT_LABELS,
   dateLabel,
   day,
   iso,
+  LINK_LABELS,
+  LinkKind,
+  plannedEnd,
+  plannedLinkConflict,
+  PredecessorLink,
   ProjectModule,
   Schedule,
-  shift,
   sorted,
   Task,
+  taskPlacement,
+  workingDay,
 } from "./schedule";
 
 type Obj = Record<string, any>;
@@ -68,6 +95,7 @@ const names: Record<string, string> = {
   "action.requested": "Начало действия",
   "action.succeeded": "Действие выполнено",
   "action.failed": "Ошибка действия",
+  "project.create": "Создание графика",
   "task.create": "Создание работы",
   "task.update": "Изменение работы",
   "task.archive": "Удаление из графика",
@@ -95,12 +123,18 @@ const inputTask = (t: Task) => ({
   duration_days: t.duration_days,
   predecessor_ids: t.predecessor_ids,
   version: t.version,
+  wbs_id: t.wbs_id,
+  predecessor_links: t.predecessor_links,
+  calendar_id: t.calendar_id,
+  constraint_type: t.constraint_type,
+  constraint_date: t.constraint_date,
 });
 
 export default function Planner() {
   const [user, setUser] = useState<Obj | null>(null),
     [projects, setProjects] = useState<Obj[]>([]),
     [pid, setPid] = useState(""),
+    [graphId, setGraphId] = useState<string | null>(null),
     [plan, setPlan] = useState<Schedule | null>(null);
   const [login, setLogin] = useState({
       email: "planner@demo.local",
@@ -114,6 +148,7 @@ export default function Planner() {
     [query, setQuery] = useState(""),
     [scale, setScale] = useState(44),
     [criticalOn, setCriticalOn] = useState(true),
+    [showBaselines, setShowBaselines] = useState(true),
     [pan, setPan] = useState<number | null>(null);
   const [selected, setSelected] = useState(""),
     [editor, setEditor] = useState<Obj | null>(null),
@@ -126,10 +161,7 @@ export default function Planner() {
     [events, setEvents] = useState<Obj[]>([]),
     [eventCount, setEventCount] = useState(0),
     [detail, setDetail] = useState<Obj | null>(null);
-  const [snapshots, setSnapshots] = useState<Obj[]>([]),
-    [activeSnap, setActiveSnap] = useState<Obj | null>(null),
-    [playing, setPlaying] = useState(false),
-    [mapGranularity, setMapGranularity] = useState<"50m" | "100m" | "zones">("50m"),
+  const [mapGranularity, setMapGranularity] = useState<"50m" | "100m" | "zones">("50m"),
     [selectedSegIdx, setSelectedSegIdx] = useState<number>(0);
   const [catalogOpen, setCatalogOpen] = useState(false),
     [extraCols, setExtraCols] = useState<Record<TableColumnKey, boolean>>({
@@ -141,6 +173,24 @@ export default function Planner() {
     }),
     [spiderPanels, setSpiderPanels] = useState<PanelState[]>(initialPanelsState),
     [ganttHeight, setGanttHeight] = useState<number>(560);
+  const [filterStatus, setFilterStatus] = useState<string>("all"),
+    [filterWbs, setFilterWbs] = useState<string>(""),
+    [filterCfId, setFilterCfId] = useState<string>(""),
+    [filterCfVal, setFilterCfVal] = useState<string>(""),
+    [groupBy, setGroupBy] = useState<string>("none"),
+    [visibleCfIds, setVisibleCfIds] = useState<string[]>([]),
+    [layouts, setLayouts] = useState<{ id: string; name: string; is_default: boolean; config: Obj }[]>([]),
+    [activeLayoutId, setActiveLayoutId] = useState<string>(""),
+    [layoutName, setLayoutName] = useState<string>(""),
+    [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!projectMenuOpen) return;
+    const close = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest(".project-switch")) setProjectMenuOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [projectMenuOpen]);
   const recorder = useRef<Recorder | null>(null),
     live = useRef<Obj>({}),
     grid = useRef<HTMLDivElement | null>(null),
@@ -148,21 +198,65 @@ export default function Planner() {
     lastDrag = useRef(0),
     scrollTimer = useRef<ReturnType<typeof setTimeout>>(),
     searchTimer = useRef<ReturnType<typeof setTimeout>>(),
-    playRef = useRef<ReturnType<typeof setInterval>>(),
     busyRef = useRef(false);
   busyRef.current = busy;
   const tasks = sorted(plan?.tasks || []),
     byId = new Map(tasks.map((t) => [t.id, t]));
-  const metrics = analyze(tasks),
-    visible = tasks.filter((t) =>
-      (t.code + " " + t.title)
-        .toLocaleLowerCase()
-        .includes(query.toLocaleLowerCase()),
-    );
+  const customFieldsData = (plan as (Schedule & {
+    custom_fields?: {
+      groups: { id: string; name: string; position: number }[];
+      fields: CustomFieldItem[];
+      values: Record<string, Record<string, any>>;
+    };
+  }) | null)?.custom_fields;
+  const customFieldsList: CustomFieldItem[] = customFieldsData?.fields ?? [];
+  const customFieldValues: Record<string, Record<string, any>> = customFieldsData?.values ?? {};
+  const activeCfCols = customFieldsList.filter((f) => visibleCfIds.includes(f.id));
+  const wbsById = new Map((plan?.wbs ?? []).map((n) => [n.id, n]));
+  const metrics = analyze(tasks, plan?.cpm);
+  const filteredTasks = tasks.filter((t) => {
+    if (!(t.code + " " + t.title).toLocaleLowerCase().includes(query.toLocaleLowerCase())) return false;
+    if (filterStatus === "not_started" && t.progress_pct > 0) return false;
+    if (filterStatus === "in_progress" && (t.progress_pct <= 0 || t.progress_pct >= 100)) return false;
+    if (filterStatus === "done" && t.progress_pct < 100) return false;
+    if (filterStatus === "critical" && !metrics.critical.has(t.id)) return false;
+    if (filterWbs && t.wbs_id !== filterWbs) return false;
+    if (filterCfId && filterCfVal.trim()) {
+      const val = customFieldValues[t.id]?.[filterCfId];
+      if (val === undefined || val === null) return false;
+      if (!String(val).toLocaleLowerCase().includes(filterCfVal.trim().toLocaleLowerCase())) return false;
+    }
+    return true;
+  });
+  const groupLabelFor = (t: Task): string => {
+    if (groupBy === "wbs") return t.wbs_id ? (wbsById.get(t.wbs_id)?.name ?? "ИСР") : "Без ИСР";
+    if (groupBy === "section") return t.section || "Без участка";
+    if (groupBy === "status") return t.progress_pct >= 100 ? "Завершена" : t.progress_pct > 0 ? "В работе" : "Не начата";
+    if (groupBy.startsWith("cf:")) {
+      const fid = groupBy.slice(3);
+      const val = customFieldValues[t.id]?.[fid];
+      return val === undefined || val === null || val === "" ? "Не заполнено" : String(val);
+    }
+    return "";
+  };
+  const visible = groupBy === "none"
+    ? filteredTasks
+    : [...filteredTasks].sort((a, b) => groupLabelFor(a).localeCompare(groupLabelFor(b), "ru"));
   const editable = !!plan?.editable;
   const serverCapabilities = (plan as (Schedule & { capabilities?: Record<string, boolean> }) | null)?.capabilities;
+  const canEditModules = serverCapabilities?.module_settings_edit ?? editable;
+  const defaultCalendar = plan?.calendars?.find((calendar) => calendar.is_default);
+  const calendarById = new Map((plan?.calendars ?? []).map((calendar) => [calendar.id, calendar]));
+  const editorEndDate = editor?.start_date ? plannedEnd(editor.start_date, Number(editor.duration_days),
+    calendarById.get(editor.calendar_id)) : null;
+  const editorCpm = editor?.id ? plan?.cpm?.tasks[editor.id] : undefined;
   const persistedSchedule = serverCapabilities?.accepted_progress === true;
-  const alertMeta = (plan as (Schedule & { alerts_meta?: { evaluated_on: string; timezone: string; delay_threshold_pp: number; mode: string } }) | null)?.alerts_meta;
+  const financialScope = serverCapabilities?.costs ? { projectId: pid, graphId, refresh: plan?.tasks } : undefined;
+  const alertMeta = plan?.alerts_meta;
+  const applyAlertEvaluation = useCallback((projectId: string, evaluatedGraph: string | null, evaluation: AlertEvaluation) => {
+    setPlan((current) => current?.project_id === projectId && (current.graph_id ?? null) === evaluatedGraph
+      ? { ...current, ...evaluation } : current);
+  }, []);
   const detailsEditable = serverCapabilities?.task_details_edit === true;
   const axes = (plan as (Schedule & { axes?: { id: string; name: string; path: string; start_m: number; end_m: number }[] }) | null)?.axes ?? [];
   const minimum = tasks.length
@@ -171,20 +265,25 @@ export default function Planner() {
   const maximum = tasks.length
     ? Math.max(...tasks.map((t) => day(t.end_date)))
     : minimum + 20;
-  const start = pan ?? minimum,
-    days = Math.max(24, Math.min(730, maximum - start + 8)),
+  const baselineBars = tasks.flatMap((task) => task.baseline_dates ?? []);
+  const dateWindow = showBaselines ? baselineBars.reduce((range, bar) => ({
+    first: Math.min(range.first, day(bar.start)), last: Math.max(range.last, day(bar.finish)),
+  }), { first: minimum, last: maximum }) : { first: minimum, last: maximum };
+  const start = pan ?? dateWindow.first,
+    days = Math.max(24, Math.min(730, dateWindow.last - start + 8)),
     width = days * scale,
     activeExtraCols = TABLE_COLUMNS_CATALOG.filter((c) => extraCols[c.key]),
-    extraWidth = activeExtraCols.reduce((s, c) => s + c.width, 0),
-    leftWidth = 530 + extraWidth,
+    extraWidth = activeExtraCols.reduce((s, c) => s + c.width, 0) + activeCfCols.length * 100,
+    leftWidth = 550 + extraWidth,
     gridCols = [
       "30px",
       "46px",
       "minmax(0, 1fr)",
       "45px",
-      "95px",
+      "115px",
       "40px",
       ...activeExtraCols.map((c) => `${c.width}px`),
+      ...activeCfCols.map(() => "100px"),
     ].join(" "),
     rowHeight = 54;
   const duration = tasks.length ? maximum - minimum + 1 : 0,
@@ -197,6 +296,7 @@ export default function Planner() {
   ) => recorder.current?.record(kind, payload, action, result);
   live.current = {
     project_id: pid,
+    graph_id: graphId,
     view,
     zoom: scale,
     query,
@@ -260,7 +360,11 @@ export default function Planner() {
     setQuery("");
     setError("");
     setRecordStatus(EMPTY_STATUS);
-    api(`/projects/${pid}/schedule`)
+    setSessions([]);
+    setTraceId("");
+    setEvents([]);
+    setEventCount(0);
+    api(graphPath(`/projects/${pid}/schedule`, graphId))
       .then((data) => {
         if (active) applyPlan(data);
       })
@@ -268,20 +372,21 @@ export default function Planner() {
     return () => {
       active = false;
     };
-  }, [pid, user?.id]);
+  }, [pid, graphId, user?.id]);
   useEffect(() => {
-    if (!pid || !user || !plan || plan.project_id !== pid) return;
+    if (!pid || !user || !plan || plan.project_id !== pid || (plan.graph_id ?? null) !== graphId) return;
     let active = true;
     const rec = new Recorder(
       pid,
       user.id,
       () =>
-        live.current.project_id === pid
+        live.current.project_id === pid && live.current.graph_id === graphId
           ? live.current
           : { project_id: pid, view: "project.leave" },
       (status) => {
         if (active) setRecordStatus(status);
       },
+      graphId,
     );
     recorder.current = rec;
     void rec.start();
@@ -296,23 +401,12 @@ export default function Planner() {
       void rec.stop();
       if (recorder.current === rec) recorder.current = null;
     };
-  }, [pid, user?.id, plan?.project_id]);
+  }, [pid, graphId, user?.id, plan?.project_id, plan?.graph_id]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(""), 4500);
     return () => clearTimeout(timer);
   }, [notice]);
-  async function loadSnapshots() {
-    if (!pid) return;
-    try {
-      const data = await api(`/projects/${pid}/playback/snapshots`);
-      setSnapshots(data);
-    } catch {}
-  }
-  useEffect(() => {
-    if (view === "playback" && pid && user) void loadSnapshots();
-  }, [view, pid, user?.id]);
-  useEffect(() => () => clearInterval(playRef.current), []);
   useEffect(() => {
     const node = document.querySelector<HTMLElement>('[data-editor="true"]');
     if (!node) return;
@@ -337,7 +431,7 @@ export default function Planner() {
     body: Obj,
     old?: Task,
   ) {
-    if (!recorder.current?.ready) {
+    if (!recorder.current?.ready || recorder.current.graphId !== graphId) {
       setError("Дождитесь подключения чёрного ящика перед изменением графика.");
       return;
     }
@@ -347,7 +441,7 @@ export default function Planner() {
     await record("action.requested", { kind, ...body }, action);
     await recorder.current.flush();
     try {
-      const response = await fetch(`/api/projects/${pid}${path}`, {
+      const response = await fetch(graphPath(`/api/projects/${pid}${path}`, graphId), {
         method,
         credentials: "same-origin",
         headers: {
@@ -393,18 +487,31 @@ export default function Planner() {
       setError("");
     }
   }
-  function newTask(startDate?: string) {
+  function editPredecessor(id: string, fields: Partial<Omit<PredecessorLink, "predecessor_id">>) {
+    setEditor((current) => {
+      if (!current) return current;
+      const links: PredecessorLink[] = current.predecessor_links ?? [];
+      const existing = links.find((link) => link.predecessor_id === id) ?? { predecessor_id: id, kind: "FS" as const, lag_days: 0 };
+      return { ...current, predecessor_links: [...links.filter((link) => link.predecessor_id !== id), { ...existing, ...fields }] };
+    });
+  }
+  function newTask(startDate?: string, nodeId?: string | null) {
     const codes = new Set(tasks.map((t) => t.code));
     let n = 1;
     const code = (i: number) => String(i).padStart(2, "0");
     while (codes.has(code(n))) n++;
     setSelected("");
+    let first = day(startDate || iso(start));
+    while (!workingDay(first, defaultCalendar)) first++;
     setEditor({
       code: code(n),
       title: "",
-      start_date: startDate || iso(start),
+      start_date: iso(first),
       duration_days: 1,
       predecessor_ids: [],
+      wbs_id: nodeId ?? null,
+      calendar_id: defaultCalendar?.id ?? null,
+      predecessor_links: [],
       version: 1,
       ...(persistedSchedule ? { section: "Основные работы", unit: "шт", volume: 1, axis_id: null, pk_start: null, pk_end: null } : {}),
     });
@@ -420,10 +527,118 @@ export default function Planner() {
     setError("");
     if (next === "recorder") void loadRecordings();
   }
+  function openGraph(id: string | null) {
+    if (busyRef.current) return;
+    setGraphId(id);
+    changeView("gantt");
+  }
+  function applyRegistryUpdate(entry: RegistryEntry) {
+    setPlan((current) => current?.project_id === pid && current.graph_id === entry.id
+      ? {
+          ...current,
+          editable: !entry.archived_at,
+          project: { ...current.project, name: entry.name, start_date: entry.start_date },
+        }
+      : current);
+  }
+  async function reloadWorkStructure() {
+    const updated: Schedule = await api(graphPath(`/projects/${pid}/schedule`, graphId));
+    setPlan((current) => current?.project_id === pid && (current.graph_id ?? null) === graphId ? updated : current);
+  }
+  const applyLayoutConfig = useCallback((cfg: Obj) => {
+    if (cfg.extraCols) setExtraCols(cfg.extraCols);
+    if (Array.isArray(cfg.visibleCfIds)) setVisibleCfIds(cfg.visibleCfIds);
+    if (typeof cfg.filterStatus === "string") setFilterStatus(cfg.filterStatus);
+    if (typeof cfg.filterWbs === "string") setFilterWbs(cfg.filterWbs);
+    if (typeof cfg.filterCfId === "string") setFilterCfId(cfg.filterCfId);
+    if (typeof cfg.filterCfVal === "string") setFilterCfVal(cfg.filterCfVal);
+    if (typeof cfg.groupBy === "string") setGroupBy(cfg.groupBy);
+    if (typeof cfg.scale === "number") setScale(cfg.scale);
+    if (typeof cfg.criticalOn === "boolean") setCriticalOn(cfg.criticalOn);
+    if (typeof cfg.showBaselines === "boolean") setShowBaselines(cfg.showBaselines);
+  }, []);
+  useEffect(() => {
+    if (!pid || !serverCapabilities?.layouts) {
+      setLayouts([]);
+      setActiveLayoutId("");
+      return;
+    }
+    let active = true;
+    api(`/projects/${pid}/layouts`)
+      .then((items: { id: string; name: string; is_default: boolean; config: Obj }[]) => {
+        if (!active) return;
+        setLayouts(items);
+        const def = items.find((item) => item.is_default);
+        if (def) {
+          setActiveLayoutId(def.id);
+          applyLayoutConfig(def.config);
+        } else {
+          setActiveLayoutId("");
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [pid, serverCapabilities?.layouts, applyLayoutConfig]);
+  async function saveUserLayout(isDefault = false) {
+    const name = layoutName.trim() || `Макет ${layouts.length + 1}`;
+    const config = {
+      extraCols,
+      visibleCfIds,
+      filterStatus,
+      filterWbs,
+      filterCfId,
+      filterCfVal,
+      groupBy,
+      scale,
+      criticalOn,
+      showBaselines,
+    };
+    setBusy(true);
+    setError("");
+    try {
+      const saved = activeLayoutId && !layoutName.trim()
+        ? await api(`/projects/${pid}/layouts/${activeLayoutId}`, "PATCH", {
+            name: layouts.find((l) => l.id === activeLayoutId)?.name ?? name,
+            is_default: isDefault,
+            config,
+          })
+        : await api(`/projects/${pid}/layouts`, "POST", { name, is_default: isDefault, config });
+      const refreshed = await api(`/projects/${pid}/layouts`);
+      setLayouts(refreshed);
+      setActiveLayoutId(saved.id);
+      setLayoutName("");
+      setNotice("Макет сохранён");
+    } catch (reason) {
+      setError((reason as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function deleteUserLayout(id: string) {
+    if (!id) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`/projects/${pid}/layouts/${id}`, "DELETE");
+      setLayouts((prev) => prev.filter((l) => l.id !== id));
+      if (activeLayoutId === id) setActiveLayoutId("");
+      setNotice("Макет удалён");
+    } catch (reason) {
+      setError((reason as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  function applyResourceAssignments(taskId: string, rows: ResourceAssignment[]) {
+    setPlan((current) => current?.project_id === pid && (current.graph_id ?? null) === graphId
+      ? { ...current, tasks: current.tasks.map((task) => task.id === taskId ? { ...task, resource_assignments: rows } : task) }
+      : current);
+    if (serverCapabilities?.costs) void reloadWorkStructure().catch((reason: Error) => setError(reason.message));
+  }
   async function loadRecordings(sid = traceId || recorder.current?.id) {
     try {
       await recorder.current?.flush();
-      const list = await api(`/projects/${pid}/recorder/sessions`);
+      const list = await api(graphPath(`/projects/${pid}/recorder/sessions`, graphId));
       setSessions(list);
       const target = list.some((s: Obj) => s.id === sid) ? sid : list[0]?.id;
       if (target) {
@@ -442,7 +657,7 @@ export default function Planner() {
     if (view !== "recorder" || !pid) return;
     const timer = setInterval(() => void loadRecordings(), 5000);
     return () => clearInterval(timer);
-  }, [view, pid, traceId]);
+  }, [view, pid, graphId, traceId]);
   async function exportTrace() {
     try {
       await record("export.requested", { session_id: traceId });
@@ -490,21 +705,8 @@ export default function Planner() {
         Math.round(e.clientY - g.y),
         Math.round(performance.now() - g.time),
       ]);
-    let begin = g.task.start_date,
-      duration = g.task.duration_days;
-    if (g.mode === "move") begin = shift(begin, delta);
-    else if (g.mode === "end") duration = Math.max(1, duration + delta);
-    else {
-      const d = Math.min(delta, duration - 1);
-      begin = shift(begin, d);
-      duration -= d;
-    }
-    setPreview({
-      id: g.task.id,
-      start_date: begin,
-      end_date: shift(begin, duration - 1),
-      duration_days: duration,
-    });
+    const placement = taskPlacement(g.task, delta, g.mode, calendarById.get(g.task.calendar_id));
+    setPreview({ id: g.task.id, ...placement });
   }
   function onDragEnd(e: React.PointerEvent) {
     const g = drag.current;
@@ -521,15 +723,7 @@ export default function Planner() {
       return;
     }
     lastDrag.current = performance.now();
-    let begin = g.task.start_date,
-      duration = g.task.duration_days;
-    if (g.mode === "move") begin = shift(begin, delta);
-    else if (g.mode === "end") duration = Math.max(1, duration + delta);
-    else {
-      const d = Math.min(delta, duration - 1);
-      begin = shift(begin, d);
-      duration -= d;
-    }
+    const placement = taskPlacement(g.task, delta, g.mode, calendarById.get(g.task.calendar_id));
     void record("gesture", {
       task_id: g.task.id,
       operation: g.mode,
@@ -537,13 +731,13 @@ export default function Planner() {
       path: g.samples,
       elapsed_ms: Math.round(performance.now() - g.time),
       from: { start: g.task.start_date, duration: g.task.duration_days },
-      to: { start: begin, duration },
+      to: { start: placement.start_date, duration: placement.duration_days },
     });
     void mutate(
       g.mode === "move" ? "task.move" : "task.resize",
       `/schedule/tasks/${g.task.id}`,
       "PUT",
-      { ...inputTask(g.task), start_date: begin, duration_days: duration },
+      { ...inputTask(g.task), start_date: placement.start_date, duration_days: placement.duration_days },
       g.task,
     );
   }
@@ -726,26 +920,43 @@ export default function Planner() {
           <span>Контрольно-сетевой график</span>
         </div>
         <div className="project-switch">
-          <select
-            name="project"
-            aria-label="График"
-            value={pid}
-            onChange={(e) => {
-              void record("selection.change", {
-                target: "project",
-                from: pid,
-                to: e.target.value,
-              });
-              setPid(e.target.value);
-            }}
+          <button
+            type="button"
+            className="project-switch-btn"
+            aria-label="Проект"
+            aria-expanded={projectMenuOpen}
+            disabled={busy}
+            onClick={() => setProjectMenuOpen((v) => !v)}
           >
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <ChevronDown size={14} />
+            <span>{projects.find((p) => p.id === pid)?.name ?? "Выберите проект"}</span>
+            <ChevronDown size={14} />
+          </button>
+          {projectMenuOpen && (
+            <div className="project-menu" role="listbox">
+              {projects.map((p) => (
+                <button
+                  type="button"
+                  key={p.id}
+                  role="option"
+                  aria-selected={p.id === pid}
+                  className={p.id === pid ? "active" : ""}
+                  onClick={() => {
+                    setProjectMenuOpen(false);
+                    if (p.id === pid) return;
+                    void record("selection.change", {
+                      target: "project",
+                      from: pid,
+                      to: p.id,
+                    });
+                    setGraphId(null);
+                    setPid(p.id);
+                  }}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
         <div className="profile">
           <div className="profile-info">
@@ -788,6 +999,7 @@ export default function Planner() {
               setUser(null);
               setPlan(null);
               setPid("");
+              setGraphId(null);
               setLogin({ ...login, password: "" });
             }}
           >
@@ -801,11 +1013,25 @@ export default function Planner() {
             ["gantt", "Диаграмма Ганта", CalendarDays],
             ["network", "Сетевой график", GitBranch],
             ["linear", "Карта участков", MapIcon],
+            ["wbs", "ИСР", ListTree],
             ["alerts", "Алерты", Bell],
+            ["financials", "Стоимость", Wallet],
+            ["baselines", "Базовые планы", GitCompare],
+            ["history", "История версий", RotateCcw],
             ["playback", "Плейбэк", History],
+            ["registry", "Реестр КСГ", FolderOpen],
+            ["calendars", "Календари", CalendarDays],
+            ["resources", "Ресурсы", Users],
+            ["custom_fields", "Поля", SlidersHorizontal],
+            ["exchange", "Импорт / экспорт", Download],
             ["modules", "Модули", Plug],
             ["recorder", "Чёрный ящик", Activity],
-          ].map(([key, title, Icon]: any) => (
+          ].filter(([key]) => (key !== "registry" || !!serverCapabilities?.schedule_registry) &&
+            (key !== "wbs" || !!plan?.wbs) && (key !== "calendars" || !!plan?.calendars) &&
+            (key !== "baselines" || !!serverCapabilities?.baselines) && (key !== "history" || !!serverCapabilities?.schedule_history) && (key !== "financials" || !!financialScope) &&
+            (key !== "custom_fields" || !!serverCapabilities?.custom_fields) &&
+            (key !== "exchange" || !!serverCapabilities?.exchange) &&
+            (key !== "resources" || !!serverCapabilities?.resource_assignments)).map(([key, title, Icon]: any) => (
             <button
               key={key}
               className={view === key ? "active" : ""}
@@ -823,20 +1049,26 @@ export default function Planner() {
         <button
           className={`rec-indicator ${recordStatus.error ? "bad" : ""}`}
           onClick={() => changeView("recorder")}
-          title={recordStatus.error || "Действия внутри графика записываются"}
+          title={
+            recordStatus.error
+              ? `Ошибка отправки записи: ${recordStatus.error}`
+              : recordStatus.ready
+                ? "Запись действий в чёрный ящик включена"
+                : "Подключаем запись действий…"
+          }
         >
           <i />
           {recordStatus.error
-            ? "Ошибка отправки записи"
+            ? "Ошибка записи"
             : recordStatus.ready
-              ? "Запись действий включена"
-              : "Подключаем запись…"}
+              ? "Запись"
+              : "Подключение…"}
           {recordStatus.pending > 0 && (
-            <span> · в очереди {recordStatus.pending}</span>
+            <span> ({recordStatus.pending})</span>
           )}
         </button>
       </div>
-      <main className="ksg-main">
+      <main className={editor ? "ksg-main with-editor" : "ksg-main"}>
         {error && (
           <div className="ksg-error" role="alert">
             <TriangleAlert size={16} />
@@ -862,7 +1094,7 @@ export default function Planner() {
               <div className="board-title-group">
                 <h1>{plan.project.name}</h1>
                   {serverCapabilities?.costs === false && (
-                    <p className="editor-help">Стоимость и ресурсы в аналитике пока оценочные, не подтверждены учётными данными.</p>
+                    <p className="editor-help">Стоимость в аналитике пока оценочная.</p>
                   )}
                 <div className="board-stats-chips">
                   <span className="stats-chip">{tasks.length} работ</span>
@@ -870,7 +1102,7 @@ export default function Planner() {
                   <span className="stats-chip">{plan.links.length} связей</span>
                 </div>
               </div>
-              {view === "modules" ? (
+              {["registry", "wbs", "calendars", "resources", "custom_fields", "exchange", "baselines", "history", "financials"].includes(view) ? null : view === "modules" ? (
                 <button
                   className="ksg-button new-project compact"
                   onClick={() =>
@@ -881,7 +1113,7 @@ export default function Planner() {
                       description: "",
                     })
                   }
-                  disabled={!editable || serverCapabilities?.modules === false}
+                  disabled={!canEditModules || serverCapabilities?.modules === false}
                 >
                   <Plus size={15} />
                   Новый модуль
@@ -904,7 +1136,50 @@ export default function Planner() {
                 </button>
               )}
             </div>
-            {view !== "recorder" && view !== "playback" && view !== "modules" && !editable && (
+            {view === "registry" && (
+              <ScheduleRegistry
+                key={pid} projectId={pid} projectStart={projects.find((item) => item.id === pid)?.start_date ?? plan.project.start_date}
+                canEdit={!!serverCapabilities?.schedule_registry_edit} onOpen={openGraph} onUpdate={applyRegistryUpdate}
+              />
+            )}
+            {view === "wbs" && (
+              <WorkBreakdown key={`${pid}:${graphId ?? ""}`} projectId={pid} graphId={graphId}
+                nodes={plan.wbs ?? []} tasks={plan.tasks} editable={!!serverCapabilities?.wbs_edit}
+                taskEditable={editable && recordStatus.ready && !busy} onChanged={reloadWorkStructure}
+                onOpenTask={(task) => { changeView("gantt"); selectTask(task, true); }}
+                onNewTask={(id) => { changeView("gantt"); newTask(undefined, id); }} />
+            )}
+            {view === "calendars" && (
+              <ProjectCalendars key={pid} projectId={pid} calendars={plan.calendars ?? []}
+                editable={!!serverCapabilities?.calendar_admin} onChanged={reloadWorkStructure} />
+            )}
+            {view === "resources" && (
+              <ResourceDirectory key={pid} projectId={pid} calendars={plan.calendars ?? []}
+                editable={!!serverCapabilities?.resource_admin} />
+            )}
+            {view === "custom_fields" && (
+              <CustomFields key={pid} projectId={pid}
+                editable={!!serverCapabilities?.custom_fields_admin} onChanged={reloadWorkStructure} />
+            )}
+            {view === "exchange" && (
+              <ScheduleExchange key={`${pid}:${graphId ?? ""}`} projectId={pid} graphId={graphId}
+                editable={editable} onImported={reloadWorkStructure} />
+            )}
+            {view === "baselines" && (
+              <Baselines key={`${pid}:${graphId ?? ""}`} projectId={pid} graphId={graphId}
+                editable={editable} onChanged={reloadWorkStructure} />
+            )}
+            {view === "history" && (
+              <ScheduleHistory key={`${pid}:${graphId ?? ""}`} projectId={pid} graphId={graphId}
+                editable={editable} onOpenGraph={(id) => { openGraph(id); changeView("gantt"); }} />
+            )}
+            {view === "financials" && financialScope && (
+              <FinancialAnalysis key={`${pid}:${graphId ?? ""}`} {...financialScope} />
+            )}
+            {["gantt", "network", "linear"].includes(view) && plan.cpm?.error && (
+              <p className="editor-help" role="alert">Расчёт сроков: {plan.cpm.error}</p>
+            )}
+            {!["registry", "wbs", "calendars", "resources", "custom_fields", "exchange", "baselines", "history", "financials", "recorder", "playback", "modules"].includes(view) && !editable && (
               <div className="readonly-banner">
                 <ShieldCheck size={16} />
                 <span>
@@ -942,7 +1217,7 @@ export default function Planner() {
                     onClick={() =>
                       setPopup({
                         kind: "calculate",
-                        start_date: plan.project.start_date,
+                        start_date: plan.calculation_start ?? plan.project.start_date,
                       })
                     }
                     disabled={!editable || busy || !tasks.length}
@@ -1075,6 +1350,12 @@ export default function Planner() {
                     />
                     Показать
                   </label>
+                  {view === "gantt" && baselineBars.length > 0 && (
+                    <label className="critical-toggle">
+                      <input type="checkbox" checked={showBaselines} onChange={(e) => setShowBaselines(e.target.checked)} />
+                      Базовые сроки
+                    </label>
+                  )}
                 </div>
                 <span>
                   {metrics.conflicts.length ? (
@@ -1089,7 +1370,7 @@ export default function Planner() {
                     </span>
                   )}
                   <span className="meta-divider">·</span>Расчётный минимум:{" "}
-                  <b>{metrics.duration} дн.</b>
+                  <b>{plan.cpm?.error ? "—" : `${metrics.duration} дн.`}</b>
                 </span>
               </div>
             )}
@@ -1144,6 +1425,10 @@ export default function Planner() {
                 projectName={plan.project.name}
                 projectStart={plan.project.start_date}
                 tasks={tasks}
+                wbs={plan.wbs}
+                cpm={plan.cpm}
+                calendars={plan.calendars}
+                financialScope={financialScope}
                 panels={spiderPanels}
                 onTogglePanel={togglePanel}
                 onMovePanel={movePanel}
@@ -1154,6 +1439,112 @@ export default function Planner() {
                   if (found) selectTask(found, true);
                 }}
               />
+              <div className="ksg-layout-bar">
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                  Статус:
+                  <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
+                    <option value="all">Все</option>
+                    <option value="not_started">Не начата</option>
+                    <option value="in_progress">В работе</option>
+                    <option value="done">Завершена</option>
+                    <option value="critical">Критические</option>
+                  </select>
+                </label>
+                {!!plan?.wbs?.length && (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                    ИСР:
+                    <select value={filterWbs} onChange={(e) => setFilterWbs(e.target.value)}>
+                      <option value="">Все узлы</option>
+                      {plan.wbs.map((w) => (
+                        <option key={w.id} value={w.id}>{w.code} · {w.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {customFieldsList.length > 0 && (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                    Фильтр по полю:
+                    <select value={filterCfId} onChange={(e) => { setFilterCfId(e.target.value); setFilterCfVal(""); }}>
+                      <option value="">Нет</option>
+                      {customFieldsList.map((f) => (
+                        <option key={f.id} value={f.id}>{f.name}</option>
+                      ))}
+                    </select>
+                    {filterCfId && (
+                      <input
+                        style={{ width: "110px" }}
+                        placeholder="Значение…"
+                        value={filterCfVal}
+                        onChange={(e) => setFilterCfVal(e.target.value)}
+                      />
+                    )}
+                  </label>
+                )}
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                  Группировка:
+                  <select value={groupBy} onChange={(e) => setGroupBy(e.target.value)}>
+                    <option value="none">Без группировки</option>
+                    <option value="wbs">По ИСР</option>
+                    <option value="section">По участку</option>
+                    <option value="status">По статусу</option>
+                    {customFieldsList.map((f) => (
+                      <option key={f.id} value={`cf:${f.id}`}>Поле: {f.name}</option>
+                    ))}
+                  </select>
+                </label>
+                {customFieldsList.length > 0 && (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    Доп. поля:
+                    {customFieldsList.map((f) => (
+                      <label key={f.id} style={{ display: "inline-flex", alignItems: "center", gap: "3px" }}>
+                        <input
+                          type="checkbox"
+                          checked={visibleCfIds.includes(f.id)}
+                          onChange={(e) =>
+                            setVisibleCfIds((prev) =>
+                              e.target.checked ? [...prev, f.id] : prev.filter((id) => id !== f.id),
+                            )
+                          }
+                        />
+                        {f.name}
+                      </label>
+                    ))}
+                  </span>
+                )}
+                {serverCapabilities?.layouts && (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "4px", marginLeft: "auto" }}>
+                    <select
+                      aria-label="Сохранённые макеты"
+                      value={activeLayoutId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setActiveLayoutId(id);
+                        const found = layouts.find((l) => l.id === id);
+                        if (found) applyLayoutConfig(found.config);
+                      }}
+                    >
+                      <option value="">Макет: по умолчанию</option>
+                      {layouts.map((l) => (
+                        <option key={l.id} value={l.id}>{l.name}{l.is_default ? " ★" : ""}</option>
+                      ))}
+                    </select>
+                    <input
+                      style={{ width: "120px" }}
+                      placeholder="Имя макета…"
+                      value={layoutName}
+                      onChange={(e) => setLayoutName(e.target.value)}
+                    />
+                    <button type="button" className="ksg-button compact" disabled={busy} onClick={() => void saveUserLayout(false)}>
+                      Сохранить макет
+                    </button>
+                    {activeLayoutId && (
+                      <button type="button" className="ksg-button compact" disabled={busy} onClick={() => void deleteUserLayout(activeLayoutId)}>
+                        Удалить
+                      </button>
+                    )}
+                  </span>
+                )}
+              </div>
               <section
                 className="gantt-surface"
                 style={{ height: ganttHeight, flex: "none" }}
@@ -1207,6 +1598,9 @@ export default function Planner() {
                         {extraCols.hours && <span>Часы</span>}
                         {extraCols.float && <span>Резерв</span>}
                         {extraCols.resource && <span>Ресурс</span>}
+                        {activeCfCols.map((f) => (
+                          <span key={f.id} title={f.name}>{f.name}</span>
+                        ))}
                       </div>
                       <div className="time-head" style={{ width }}>
                         <div className="months">
@@ -1307,8 +1701,8 @@ export default function Planner() {
                                 {t.progress_pct == null ? '—' : `${t.progress_pct}%`}
                               </span>
                               {extraCols.cost && (
-                                <span className="task-extra" title={`План: ${taskCostPlan(t).toLocaleString("ru-RU")} ₽`}>
-                                  {fmtMoneyShort(taskCostPlan(t))}
+                                <span className="task-extra" title={t.cost_plan === null ? "Стоимость по ставкам не рассчитана" : `План: ${taskCostPlan(t).toLocaleString("ru-RU")} ₽`}>
+                                  {t.cost_plan === null ? "—" : fmtMoneyShort(taskCostPlan(t))}
                                 </span>
                               )}
                               {extraCols.volume && (
@@ -1331,6 +1725,19 @@ export default function Planner() {
                                   {taskResource(t).name}
                                 </span>
                               )}
+                              {activeCfCols.map((f) => {
+                                const val = customFieldValues[t.id]?.[f.id];
+                                const text = val === undefined || val === null || val === ""
+                                  ? "—"
+                                  : typeof val === "boolean"
+                                    ? (val ? "Да" : "Нет")
+                                    : String(val);
+                                return (
+                                  <span key={f.id} className="task-extra" title={text}>
+                                    {text}
+                                  </span>
+                                );
+                              })}
                             </div>
                             <div
                               className="timeline-row"
@@ -1353,12 +1760,18 @@ export default function Planner() {
                                 }
                               }}
                             >
+                              {showBaselines && t.baseline_dates?.map((baseline) => (
+                                <span key={baseline.slot} className={`baseline-bar baseline-slot-${baseline.slot}`}
+                                  aria-label={`БП-${baseline.slot}: ${baseline.name}`}
+                                  title={`БП-${baseline.slot} · ${baseline.name}\n${baseline.start} — ${baseline.finish}`}
+                                  style={{ left: (day(baseline.start) - start) * scale + 2,
+                                    width: Math.max(4, (day(baseline.finish) - day(baseline.start) + 1) * scale - 4),
+                                    top: 41 + (baseline.slot - 1) * 4 }} />
+                              ))}
                               {daysList
-                                .filter((d) =>
-                                  [0, 6].includes(
-                                    new Date(d * 86400000).getUTCDay(),
-                                  ),
-                                )
+                                .filter((d) => t.calendar_id
+                                  ? !workingDay(d, calendarById.get(t.calendar_id))
+                                  : [0, 6].includes(new Date(d * 86400000).getUTCDay()))
                                 .map((d) => (
                                   <i
                                     className="weekend-cell"
@@ -1369,14 +1782,18 @@ export default function Planner() {
                                     }}
                                   />
                                 ))}
+                              {(() => {
+                                const barLeft = (day(t.start_date) - start) * scale + (t.duration_days === 0 ? scale / 2 - 8 : 2);
+                                const barWidth = t.duration_days === 0 ? 16 : Math.max(6, (day(t.end_date) - day(t.start_date) + 1) * scale - 4);
+                                const showInside = t.duration_days * scale >= 65;
+                                const showOutside = t.duration_days === 0 || t.duration_days * scale < 150;
+                                return (
+                                  <>
                               <div
-                                className={`gantt-bar ${isCritical ? "is-critical" : ""} ${conflict ? "has-conflict" : ""} ${preview?.id === t.id ? "dragging" : ""}`}
+                                className={`gantt-bar ${t.duration_days === 0 ? "is-milestone" : ""} ${isCritical ? "is-critical" : ""} ${conflict ? "has-conflict" : ""} ${preview?.id === t.id ? "dragging" : ""}`}
                                 style={{
-                                  left: (day(t.start_date) - start) * scale + 2,
-                                  width: Math.max(
-                                    6,
-                                    t.duration_days * scale - 4,
-                                  ),
+                                  left: barLeft,
+                                  width: barWidth,
                                 }}
                                 role="button"
                                 tabIndex={0}
@@ -1416,6 +1833,7 @@ export default function Planner() {
                                     e.preventDefault();
                                     const delta =
                                       e.key === "ArrowLeft" ? -1 : 1;
+                                    const next = taskPlacement(source, delta, "move", calendarById.get(source.calendar_id ?? ""));
                                     void record("gesture", {
                                       task_id: t.id,
                                       operation: "keyboard_move",
@@ -1427,10 +1845,7 @@ export default function Planner() {
                                       "PUT",
                                       {
                                         ...inputTask(source),
-                                        start_date: shift(
-                                          source.start_date,
-                                          delta,
-                                        ),
+                                        start_date: next.start_date,
                                       },
                                       source,
                                     );
@@ -1440,7 +1855,7 @@ export default function Planner() {
                                 {t.progress_pct > 0 && (
                                   <span className="bar-progress" style={{width: `${Math.min(100, t.progress_pct)}%`}} />
                                 )}
-                                {editable && (
+                                {editable && t.duration_days > 0 && (
                                   <span
                                     className="bar-handle start"
                                     aria-label={`Начало ${t.code}`}
@@ -1449,13 +1864,13 @@ export default function Planner() {
                                     }
                                   />
                                 )}
-                                {t.duration_days * scale > 42 && (
+                                {showInside && (
                                   <span className="bar-label">
                                     <span>{t.title}</span>
                                     <small>{t.duration_days} дн.</small>
                                   </span>
                                 )}
-                                {editable && (
+                                {editable && t.duration_days > 0 && (
                                   <span
                                     className="bar-handle end"
                                     aria-label={`Длительность ${t.code}`}
@@ -1465,6 +1880,17 @@ export default function Planner() {
                                   />
                                 )}
                               </div>
+                              {showOutside && (
+                                <span
+                                  className="bar-side-label"
+                                  style={{ left: barLeft + barWidth + 10 }}
+                                >
+                                  {t.title} {t.duration_days > 0 ? `(${t.duration_days} дн.)` : "(Веха)"}
+                                </span>
+                              )}
+                                  </>
+                                );
+                              })()}
                             </div>
                           </div>
                         );
@@ -1481,23 +1907,33 @@ export default function Planner() {
                         <defs>
                           <marker
                             id="gantt-arrow"
-                            markerWidth="7"
-                            markerHeight="7"
+                            markerWidth="6"
+                            markerHeight="6"
                             refX="5"
-                            refY="3.5"
+                            refY="3"
                             orient="auto"
                           >
-                            <path d="M0 0 L7 3.5 L0 7" fill="#475569" />
+                            <path d="M0 0.5 L6 3 L0 5.5 z" fill="#64748b" />
+                          </marker>
+                          <marker
+                            id="gantt-critical"
+                            markerWidth="6"
+                            markerHeight="6"
+                            refX="5"
+                            refY="3"
+                            orient="auto"
+                          >
+                            <path d="M0 0.5 L6 3 L0 5.5 z" fill="#dc2626" />
                           </marker>
                           <marker
                             id="gantt-warning"
-                            markerWidth="7"
-                            markerHeight="7"
+                            markerWidth="6"
+                            markerHeight="6"
                             refX="5"
-                            refY="3.5"
+                            refY="3"
                             orient="auto"
                           >
-                            <path d="M0 0 L7 3.5 L0 7" fill="#dc2626" />
+                            <path d="M0 0.5 L6 3 L0 5.5 z" fill="#d97706" />
                           </marker>
                         </defs>
                         {plan.links.map((link) => {
@@ -1506,28 +1942,36 @@ export default function Planner() {
                             ),
                             b = visible.findIndex((t) => t.id === link.to);
                           if (a < 0 || b < 0) return null;
-                          const from = display(visible[a]),
-                            to = display(visible[b]),
-                            sx = (day(from.end_date) - start + 1) * scale - 1,
-                            tx = (day(to.start_date) - start) * scale,
-                            sy = a * rowHeight + rowHeight / 2,
-                            ty = b * rowHeight + rowHeight / 2;
-                          const warning =
-                            day(to.start_date) <= day(from.end_date);
-                          const d =
-                            tx - sx > 14
-                              ? `M${sx} ${sy} H${sx + 10} V${ty} H${tx - 3}`
-                              : `M${sx} ${sy} H${sx + 10} V${sy + 22} H${tx - 10} V${ty} H${tx - 3}`;
+                          const from = display(visible[a]), to = display(visible[b]);
+                          const kind = link.kind ?? "FS";
+                          const anchorX = (task: Task, finish: boolean) => task.duration_days === 0
+                            ? (day(task.start_date) - start + 0.5) * scale
+                            : (day(finish ? task.end_date : task.start_date) - start + Number(finish)) * scale;
+                          const sx = anchorX(from, kind[0] === "F"), tx = anchorX(to, kind[1] === "F");
+                          const sourceDirection = kind[0] === "F" ? 1 : -1;
+                          const targetDirection = kind[1] === "F" ? 1 : -1;
+                          const sy = a * rowHeight + rowHeight / 2, ty = b * rowHeight + rowHeight / 2;
+                          const warning = plannedLinkConflict(link, from, to);
+                          const criticalLink = criticalOn && metrics.critical.has(link.from) && metrics.critical.has(link.to);
+                          const dirY = ty >= sy ? 1 : -1;
+                          const d = kind === "FS" && tx > sx + 14
+                            ? `M${sx - 2} ${sy} H${sx + Math.min(16, (tx - sx) / 2)} V${ty} H${tx}`
+                            : kind === "FS" && tx >= sx - 4 && a !== b
+                              ? `M${sx - 8} ${sy + dirY * 15} V${ty} H${tx}`
+                              : `M${sx} ${sy} H${sx + sourceDirection * 8} V${sy + dirY * 22} H${tx + targetDirection * 8} V${ty} H${tx + targetDirection * 2}`;
+                          const markerId = warning ? "gantt-warning" : criticalLink ? "gantt-critical" : "gantt-arrow";
+                          const strokeColor = warning ? "#d97706" : criticalLink ? "#dc2626" : "#64748b";
                           return (
                             <path
                               key={link.id}
                               d={d}
                               fill="none"
-                              stroke={warning ? "#dc2626" : "#475569"}
-                              strokeWidth={1.8}
+                              stroke={strokeColor}
+                              strokeWidth={criticalLink ? 1.9 : 1.5}
+                              strokeDasharray={warning ? "4 3" : undefined}
                               strokeLinejoin="round"
-                              markerEnd={`url(#${warning ? "gantt-warning" : "gantt-arrow"})`}
-                            />
+                              markerEnd={`url(#${markerId})`}
+                            ><title>{`${kind} · ${LINK_LABELS[kind]} · ${link.lag_days ?? 0} дн.`}</title></path>
                           );
                         })}
                         {today >= start && today < start + days && (
@@ -1610,6 +2054,10 @@ export default function Planner() {
                 projectName={plan.project.name}
                 projectStart={plan.project.start_date}
                 tasks={tasks}
+                wbs={plan.wbs}
+                cpm={plan.cpm}
+                calendars={plan.calendars}
+                financialScope={financialScope}
                 panels={spiderPanels}
                 onTogglePanel={togglePanel}
                 onMovePanel={movePanel}
@@ -1625,6 +2073,10 @@ export default function Planner() {
                 projectName={plan.project.name}
                 projectStart={plan.project.start_date}
                 tasks={tasks}
+                wbs={plan.wbs}
+                cpm={plan.cpm}
+                calendars={plan.calendars}
+                financialScope={financialScope}
                 panels={spiderPanels}
                 onTogglePanel={togglePanel}
                 onMovePanel={movePanel}
@@ -1670,7 +2122,7 @@ export default function Planner() {
                     <div className="network-caption">
                       <GitBranch size={17} />
                       <span>
-                        Работы связаны по правилу «окончание → начало»
+                        Технологические зависимости работ
                       </span>
                       <small>Двойной клик по работе — редактировать</small>
                     </div>
@@ -1683,16 +2135,46 @@ export default function Planner() {
                         <defs>
                           <marker
                             id="net-arrow"
-                            markerWidth="8"
-                            markerHeight="8"
-                            refX="7"
-                            refY="4"
+                            markerWidth="7"
+                            markerHeight="7"
+                            refX="6"
+                            refY="3.5"
                             orient="auto"
                           >
-                            <path d="M0 0 L8 4 L0 8" fill="#475569" />
+                            <path d="M0 0.5 L7 3.5 L0 6.5 z" fill="#64748b" />
+                          </marker>
+                          <marker
+                            id="net-arrow-critical"
+                            markerWidth="7"
+                            markerHeight="7"
+                            refX="6"
+                            refY="3.5"
+                            orient="auto"
+                          >
+                            <path d="M0 0.5 L7 3.5 L0 6.5 z" fill="#dc2626" />
                           </marker>
                         </defs>
-                        {plan.links.map((l) => {
+                        {(() => {
+                          const incomingMap = new Map<string, string[]>();
+                          for (const edge of plan.links) {
+                            const arr = incomingMap.get(edge.to) ?? [];
+                            arr.push(edge.id);
+                            incomingMap.set(edge.to, arr);
+                          }
+                          for (const [toId, arr] of incomingMap) {
+                            const targetPos = positions.get(toId);
+                            arr.sort((idA, idB) => {
+                              const linkA = plan.links.find((x) => x.id === idA)!;
+                              const linkB = plan.links.find((x) => x.id === idB)!;
+                              const posA = positions.get(linkA.from);
+                              const posB = positions.get(linkB.from);
+                              const bypassA = targetPos && posA && targetPos.x - (posA.x + 180) > 90 ? 1 : 0;
+                              const bypassB = targetPos && posB && targetPos.x - (posB.x + 180) > 90 ? 1 : 0;
+                              if (bypassA !== bypassB) return bypassA - bypassB;
+                              return (posA?.y ?? 0) - (posB?.y ?? 0);
+                            });
+                          }
+                          return plan.links.map((l) => {
                           const a = positions.get(l.from),
                             b = positions.get(l.to);
                           if (!a || !b) return null;
@@ -1700,17 +2182,38 @@ export default function Planner() {
                             criticalOn &&
                             metrics.critical.has(l.from) &&
                             metrics.critical.has(l.to);
+                          const siblings = incomingMap.get(l.to) ?? [l.id];
+                          const idx = siblings.indexOf(l.id);
+                          const spread = siblings.length > 1 ? (idx - (siblings.length - 1) / 2) * 14 : 0;
+                          const yOffset = Math.max(-20, Math.min(20, spread));
+                          const x1 = a.x + 180, y1 = a.y + 35;
+                          const x2 = b.x - 2, y2 = b.y + 35 + yOffset;
+                          const skipsCols = x2 - x1 > 90;
+                          let d: string;
+                          if (!skipsCols) {
+                            const midX = (x1 + x2) / 2;
+                            d = `M${x1} ${y1} H${x1 + 8} C${midX} ${y1},${midX} ${y2},${x2 - 10} ${y2} H${x2}`;
+                          } else {
+                            const laneY = Math.max(a.y, b.y) + 88;
+                            const dir1 = laneY >= y1 ? 1 : -1;
+                            const dir2 = y2 <= laneY ? -1 : 1;
+                            const r = 8;
+                            const cx1 = x1 + 18;
+                            const cx2 = x2 - 18;
+                            d = `M${x1} ${y1} H${cx1 - r} Q${cx1} ${y1} ${cx1} ${y1 + dir1 * r} V${laneY - dir1 * r} Q${cx1} ${laneY} ${cx1 + r} ${laneY} H${cx2 - r} Q${cx2} ${laneY} ${cx2} ${laneY + dir2 * r} V${y2 - dir2 * r} Q${cx2} ${y2} ${cx2 + r} ${y2} H${x2}`;
+                          }
                           return (
                             <path
                               key={l.id}
-                              d={`M${a.x + 180} ${a.y + 35} C${a.x + 210} ${a.y + 35},${b.x - 30} ${b.y + 35},${b.x - 5} ${b.y + 35}`}
+                              d={d}
                               fill="none"
                               stroke={critical ? "#dc2626" : "#64748b"}
-                              strokeWidth={critical ? 2.5 : 1.8}
-                              markerEnd="url(#net-arrow)"
-                            />
+                              strokeWidth={critical ? 2.2 : 1.6}
+                              markerEnd={`url(#${critical ? "net-arrow-critical" : "net-arrow"})`}
+                            ><title>{`${l.kind ?? "FS"} · ${l.lag_days ?? 0} дн.`}</title></path>
                           );
-                        })}
+                        });
+                        })()}
                         {visible.map((t) => {
                           const p = positions.get(t.id)!;
                           return (
@@ -2114,7 +2617,6 @@ export default function Planner() {
               const alerts: Alert[] = plan.alerts || [];
               const criticalAlerts = alerts.filter(a => a.level === 'critical');
               const warningAlerts = alerts.filter(a => a.level === 'warning');
-              const infoAlerts = alerts.filter(a => a.level === 'info');
               return (
                 <section className="alerts-page">
                   <div className="alerts-header">
@@ -2129,13 +2631,19 @@ export default function Planner() {
                         <span className="alert-counter critical">{criticalAlerts.length} критических</span>
                       )}
                       {warningAlerts.length > 0 && (
-                        <span className="alert-counter warning">{warningAlerts.length} предупреждений</span>
+                        <span className="alert-counter warning">
+                          {warningAlerts.length} {warningAlerts.length % 10 === 1 && warningAlerts.length % 100 !== 11 ? "предупреждение" : warningAlerts.length % 10 >= 2 && warningAlerts.length % 10 <= 4 && (warningAlerts.length % 100 < 10 || warningAlerts.length % 100 >= 20) ? "предупреждения" : "предупреждений"}
+                        </span>
                       )}
                       {alerts.length === 0 && (
                         <span className="alert-counter ok">Нет активных оповещений</span>
                       )}
                     </div>
                   </div>
+                  {serverCapabilities?.alert_history && (
+                    <AlertHistory key={`${pid}:${graphId ?? ""}`} projectId={pid} graphId={graphId}
+                      timezone={alertMeta?.timezone} onEvaluation={applyAlertEvaluation} />
+                  )}
                   <div className="alerts-list">
                     {alerts.length === 0 && (
                       <div className="ksg-empty">
@@ -2170,88 +2678,13 @@ export default function Planner() {
             })()}
 
             {/* ═══════════ ПЛЕЙБЭК ═══════════ */}
-            {view === "playback" && (() => {
-              if (serverCapabilities?.playback === false) {
-                return <section className="ksg-empty">Плейбэк графика пока не подключён к FastAPI. Запись и выгрузка событий доступны в чёрном ящике.</section>;
-              }
-              const viewSnapshot = async (sid: string) => {
-                try {
-                  const snap = await api(`/projects/${pid}/playback/snapshots/${sid}`);
-                  setActiveSnap(snap);
-                } catch {}
-              };
-              const autoPlay = () => {
-                if (snapshots.length < 2) return;
-                clearInterval(playRef.current);
-                setPlaying(true);
-                let idx = 0;
-                playRef.current = setInterval(async () => {
-                  if (idx >= snapshots.length) {
-                    clearInterval(playRef.current);
-                    setPlaying(false);
-                    return;
-                  }
-                  await viewSnapshot(snapshots[idx].id);
-                  idx++;
-                }, 1500);
-              };
-              return (
-                <section className="playback-page">
-                  <div className="playback-header">
-                    <History size={20} />
-                    <div>
-                      <h2>Плейбэк изменений графика</h2>
-                      <p>Воспроизведение истории изменений. Каждое действие создаёт снимок состояния всех работ.</p>
-                    </div>
-                    <div className="playback-controls">
-                      <button className="ksg-button" onClick={loadSnapshots}><RefreshCw size={15} /> Обновить</button>
-                      <button className="ksg-primary" onClick={autoPlay} disabled={playing || snapshots.length < 2}>
-                        <Play size={15} /> {playing ? 'Воспроизведение…' : 'Воспроизвести'}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="playback-timeline">
-                    {snapshots.map((s, i) => (
-                      <button key={s.id} className={`snap-dot ${activeSnap?.id === s.id ? 'active' : ''}`}
-                        title={`${s.action} · ${new Date(s.timestamp * 1000).toLocaleTimeString('ru-RU')}`}
-                        onClick={() => viewSnapshot(s.id)}>
-                        <span className="snap-idx">{i + 1}</span>
-                      </button>
-                    ))}
-                    {snapshots.length === 0 && <span className="ksg-empty">Снимков пока нет — начните работать с графиком</span>}
-                  </div>
-                  {activeSnap && (
-                    <div className="playback-snapshot">
-                      <div className="snap-meta">
-                        <b>Снимок #{activeSnap.id}</b> · {activeSnap.action} · {new Date(activeSnap.timestamp * 1000).toLocaleString('ru-RU')}
-                      </div>
-                      <table className="snap-table">
-                        <thead>
-                          <tr><th>Код</th><th>Работа</th><th>ПК</th><th>Начало</th><th>Дней</th><th>Прогресс</th></tr>
-                        </thead>
-                        <tbody>
-                          {(activeSnap.tasks || []).map((t: any) => (
-                            <tr key={t.id}>
-                              <td><b>{t.code}</b></td>
-                              <td>{t.title}</td>
-                              <td>{((t.pk_start||0)/100).toFixed(0)}–{((t.pk_end||0)/100).toFixed(0)}</td>
-                              <td>{t.start_date}</td>
-                              <td>{t.duration_days}</td>
-                              <td>
-                                <span className="snap-progress-bar">
-                                  <span style={{width: `${t.progress_pct || 0}%`}} />
-                                </span>
-                                {t.progress_pct || 0}%
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </section>
-              );
-            })()}
+            {view === "playback" && (
+              serverCapabilities?.playback === false ? (
+                <section className="ksg-empty">История графика недоступна для этого проекта или роли.</section>
+              ) : (
+                <Playback key={`${pid}:${graphId ?? ""}`} projectId={pid} graphId={graphId} actionNames={names} />
+              )
+            )}
 
             {/* ═══════════ МОДУЛИ ═══════════ */}
             {view === "modules" && (() => {
@@ -2259,16 +2692,29 @@ export default function Planner() {
                 return <section className="ksg-empty">Управление модулями пока не подключено к FastAPI.</section>;
               }
               const mods: ProjectModule[] = plan.modules || [];
-              const toggleModule = async (modId: string) => {
+              const toggleModule = async (module: ProjectModule) => {
+                if (busyRef.current) return;
+                setBusy(true);
                 try {
-                  await api(`/projects/${pid}/modules/${modId}/toggle`, "POST");
-                  const data = await api(`/projects/${pid}/schedule`);
-                  applyPlan(data);
-                } catch (e: any) { setError(e.message); }
+                  const path = `/projects/${pid}/modules/${module.id}`;
+                  if (serverCapabilities?.module_settings_edit === undefined) {
+                    const modules = await api(`${path}/toggle`, "POST");
+                    setPlan((current) => current?.project_id === pid ? { ...current, modules } : current);
+                  } else {
+                    const updated: ProjectModule = await api(path, "PATCH", { enabled: !module.enabled });
+                    setPlan((current) => current?.project_id === pid
+                      ? { ...current, modules: current.modules.map((item) => item.id === updated.id ? updated : item) }
+                      : current);
+                  }
+                } catch (e) {
+                  setError((e as Error).message);
+                } finally {
+                  setBusy(false);
+                }
               };
               const kindIcons: Record<string, any> = {
                 ksg: CalendarDays, cv: Activity, gnss: MapIcon,
-                telemetry: Square, reports: Download, custom: Plug,
+                telemetry: History, reports: Download, custom: Plug,
               };
               return (
                 <section className="modules-page">
@@ -2276,7 +2722,6 @@ export default function Planner() {
                     <Plug size={20} />
                     <div>
                       <h2>Модули КСГ-платформы</h2>
-                      <p>Подключаемые модули ERP-системы стройконтроля. Включайте и отключайте функциональные блоки без остановки ядра.</p>
                     </div>
                   </div>
                   <div className="modules-grid">
@@ -2288,21 +2733,24 @@ export default function Planner() {
                           <div className="module-info">
                             <h3>{m.name}</h3>
                             <span className={`module-status status-${m.status}`}>
-                              {m.status === 'active' ? '● Активен' : m.status === 'error' ? '● Ошибка' : '○ Ожидание'}
+                              {m.status === 'active' ? 'Работает' : m.status === 'error' ? 'Ошибка'
+                                : m.enabled ? 'Ожидает интеграции' : 'Выключен'}
                             </span>
                             <span className="module-kind">{m.kind.toUpperCase()}</span>
+                            {m.description && <p>{m.description}</p>}
+                            {typeof m.config.endpoint === "string" && m.config.endpoint && (
+                              <p className="module-endpoint">{m.config.endpoint}</p>
+                            )}
                           </div>
-                          <button className={`module-toggle ${m.enabled ? 'on' : 'off'}`}
-                            onClick={() => toggleModule(m.id)}>
-                            {m.enabled ? 'Отключить' : 'Подключить'}
-                          </button>
+                          {!m.locked && canEditModules && (
+                            <button className={`module-toggle ${m.enabled ? 'on' : 'off'}`}
+                              disabled={busy} onClick={() => void toggleModule(m)}>
+                              {m.enabled ? 'Выключить' : 'Включить'}
+                            </button>
+                          )}
                         </div>
                       );
                     })}
-                  </div>
-                  <div className="modules-footer">
-                    <Layers size={15} />
-                    <span>Модульная архитектура позволяет подключать CV, GNSS, телеметрию и отчётность к единому ядру КСГ без изменения кода.</span>
                   </div>
                 </section>
               );
@@ -2478,6 +2926,13 @@ export default function Planner() {
                   duration_days: Number(editor.duration_days),
                   predecessor_ids: editor.predecessor_ids,
                   version: editor.version,
+                  ...(plan?.wbs && editor.wbs_id !== original?.wbs_id ? { wbs_id: editor.wbs_id ?? null } : {}),
+                  ...(plan?.cpm ? {
+                    predecessor_links: editor.predecessor_links ?? [],
+                    calendar_id: editor.calendar_id ?? null,
+                    constraint_type: editor.constraint_type ?? null,
+                    constraint_date: editor.constraint_type ? editor.constraint_date || null : null,
+                  } : {}),
                   ...(!persistedSchedule ? {
                     section: editor.section || "Прочие",
                     pk_start: Number(editor.pk_start ?? 10000),
@@ -2527,11 +2982,11 @@ export default function Planner() {
                 />
               </label>
               <label>
-                Длительность, дней
+                {plan?.cpm ? "Длительность, рабочих дней" : "Длительность, дней"}
                 <input
                   name="duration_days"
                   type="number"
-                  min={1}
+                  min={plan?.cpm ? 0 : 1}
                   max={3650}
                   step={1}
                   value={editor.duration_days}
@@ -2559,19 +3014,49 @@ export default function Planner() {
             <div className="end-preview">
               <CalendarDays size={15} />
               <span>Окончание</span>
-              <b>
-                {editor.start_date && Number(editor.duration_days) > 0
-                  ? dateLabel(
-                      shift(
-                        editor.start_date,
-                        Number(editor.duration_days) - 1,
-                      ),
-                    )
-                  : "—"}
-              </b>
+              <b>{editorEndDate ? dateLabel(editorEndDate) : "—"}</b>
             </div>
-            <label>Предшествующие работы</label>
+            {plan?.cpm && <>
+              <label>Рабочий календарь
+                <select name="calendar_id" value={editor.calendar_id ?? ""} disabled={!editable}
+                  onChange={(e) => setEditor({ ...editor, calendar_id: e.target.value || null })}>
+                  <option value="">Все дни рабочие</option>
+                  {plan.calendars?.map((calendar) => <option key={calendar.id} value={calendar.id}>{calendar.name}</option>)}
+                </select>
+              </label>
+              {editor.start_date && !workingDay(day(editor.start_date), calendarById.get(editor.calendar_id)) &&
+                <small className="editor-help">Дата начала приходится на нерабочий день календаря.</small>}
+              <label>Ограничение срока
+                <select name="constraint_kind" value={editor.constraint_type ?? ""} disabled={!editable}
+                  onChange={(e) => setEditor({ ...editor, constraint_type: e.target.value || null,
+                    constraint_date: e.target.value ? editor.constraint_date : null })}>
+                  <option value="">Без ограничения</option>
+                  {Object.entries(CONSTRAINT_LABELS).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                </select>
+              </label>
+              {editor.constraint_type && <label>Дата ограничения
+                <input type="date" name="constraint_date" required disabled={!editable}
+                  value={editor.constraint_date ?? ""} onChange={(e) => setEditor({ ...editor, constraint_date: e.target.value })} />
+              </label>}
+              {editorCpm && <dl className="task-cpm-details">
+                <dt>Ранние даты</dt><dd>{dateLabel(editorCpm.early_start)} – {dateLabel(editorCpm.early_finish)}</dd>
+                <dt>Поздние даты</dt><dd>{dateLabel(editorCpm.late_start)} – {dateLabel(editorCpm.late_finish)}</dd>
+                <dt>Полный резерв</dt><dd>{editorCpm.total_float} раб. дн.</dd>
+                <dt>Свободный резерв</dt><dd>{editorCpm.free_float} раб. дн.</dd>
+              </dl>}
+            </>}
             {persistedSchedule && <p className="editor-help">{detailsEditable ? "Процент выполнения рассчитывается по принятому факту. Изменение факта — в стройконтроле." : "Дополнительные атрибуты доступны только для просмотра."}</p>}
+            {!!plan?.wbs?.length && <label>
+              Элемент ИСР
+              <select name="wbs_id" value={editor.wbs_id ?? ""} disabled={!editable}
+                onChange={(e) => setEditor({ ...editor, wbs_id: e.target.value || null })}>
+                <option value="">Без элемента ИСР</option>
+                {editor.wbs_id && !plan.wbs.some((node) => node.id === editor.wbs_id && !node.archived_at) && (
+                  <option value={editor.wbs_id} disabled>Элемент в архиве</option>
+                )}
+                {activeWbsRows(plan.wbs).map(({ node, code }) => <option key={node.id} value={node.id}>{code} · {node.name}</option>)}
+              </select>
+            </label>}
             <div className="editor-grid">
               <label>
                 Секция
@@ -2683,31 +3168,52 @@ export default function Planner() {
                 />
               </label>
             </div>
+            <label>Предшествующие работы</label>
             <div className="predecessor-list">
               {tasks
                 .filter((t) => t.id !== editor.id)
-                .map((t) => (
-                  <label className="predecessor" key={t.id}>
+                .map((t) => {
+                  const checked = editor.predecessor_ids.includes(t.id);
+                  const details = (editor.predecessor_links as PredecessorLink[] | undefined)
+                    ?.find((link) => link.predecessor_id === t.id);
+                  return <div key={t.id} className="predecessor-item">
+                  <label className="predecessor">
                     <input
                       name="predecessor"
                       type="checkbox"
-                      checked={editor.predecessor_ids.includes(t.id)}
+                      checked={checked}
                       disabled={!editable}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const selected = e.target.checked;
                         setEditor({
                           ...editor,
-                          predecessor_ids: e.target.checked
+                          predecessor_ids: selected
                             ? [...editor.predecessor_ids, t.id]
                             : editor.predecessor_ids.filter(
                                 (p: string) => p !== t.id,
-                              ),
-                        })
-                      }
+                          ),
+                          predecessor_links: selected ? editor.predecessor_links : (editor.predecessor_links ?? [])
+                            .filter((link: PredecessorLink) => link.predecessor_id !== t.id),
+                        });
+                      }}
                     />
                     <b>{t.code}</b>
                     <span>{t.title}</span>
                   </label>
-                ))}
+                  {checked && plan?.cpm && <div className="editor-grid predecessor-settings">
+                    <label>Тип связи
+                      <select value={details?.kind ?? "FS"} disabled={!editable}
+                        onChange={(e) => editPredecessor(t.id, { kind: e.target.value as LinkKind })}>
+                        {Object.entries(LINK_LABELS).map(([kind, label]) => <option key={kind} value={kind}>{kind} · {label}</option>)}
+                      </select>
+                    </label>
+                    <label>Лаг, кал. дн.
+                      <input type="number" min={-3650} max={3650} step={1} required value={details?.lag_days ?? 0}
+                        disabled={!editable} onChange={(e) => editPredecessor(t.id, { lag_days: Number(e.target.value) })} />
+                    </label>
+                  </div>}
+                  </div>;
+                })}
               {tasks.filter((t) => t.id !== editor.id).length === 0 && (
                 <small>Других работ пока нет</small>
               )}
@@ -2741,10 +3247,68 @@ export default function Planner() {
               </>
             )}
             <p className="editor-help">
-              Связь «окончание → начало». Сроки считаются в календарных днях.
-              Все изменения записываются.
+              {plan?.cpm ? "Длительность 0 создаёт веху. Сроки других работ меняются по команде «Рассчитать по связям»."
+                : "Связь «окончание → начало». Сроки считаются в календарных днях."}
             </p>
           </form>
+          {serverCapabilities?.custom_fields && editor.id && byId.has(editor.id) && customFieldsList.length > 0 && (
+            <div className="registry-form" style={{ marginTop: "12px" }}>
+              <h3>Пользовательские поля</h3>
+              {customFieldsList.map((f) => {
+                const currentVal = customFieldValues[editor.id!]?.[f.id];
+                const saveCf = async (val: any) => {
+                  try {
+                    await api(`/projects/${pid}/custom-fields/works/${editor.id}`, "PUT", {
+                      values: { [f.id]: val },
+                    });
+                    await reloadWorkStructure();
+                  } catch (reason) {
+                    setError((reason as Error).message);
+                  }
+                };
+                return (
+                  <label key={f.id}>
+                    {f.name}{f.required ? " *" : ""}
+                    {f.field_type === "boolean" ? (
+                      <input
+                        type="checkbox"
+                        disabled={!editable}
+                        checked={Boolean(currentVal)}
+                        onChange={(e) => void saveCf(e.target.checked)}
+                      />
+                    ) : f.field_type === "select" ? (
+                      <select
+                        disabled={!editable}
+                        value={currentVal ?? ""}
+                        onChange={(e) => void saveCf(e.target.value || null)}
+                      >
+                        <option value="">—</option>
+                        {f.options.map((opt) => (
+                          <option key={opt} value={opt}>{opt}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type={f.field_type === "number" ? "number" : f.field_type === "date" ? "date" : "text"}
+                        disabled={!editable}
+                        defaultValue={currentVal ?? ""}
+                        key={`${editor.id}-${f.id}-${String(currentVal ?? "")}`}
+                        onBlur={(e) => {
+                          const raw = e.target.value;
+                          const nextVal = raw === "" ? null : f.field_type === "number" ? Number(raw) : raw;
+                          if (nextVal !== (currentVal ?? null)) void saveCf(nextVal);
+                        }}
+                      />
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+          {serverCapabilities?.resource_assignments && editor.id && byId.has(editor.id) && (
+            <ResourceAssignments key={editor.id} projectId={pid} graphId={graphId}
+              task={byId.get(editor.id)!} editable={editable} onChanged={applyResourceAssignments} />
+          )}
         </aside>
       )}
       {popup && (
@@ -2796,6 +3360,9 @@ export default function Planner() {
                     {
                       ...inputTask(t),
                       predecessor_ids: [...t.predecessor_ids, popup.from],
+                      ...(plan?.cpm ? { predecessor_links: [...(t.predecessor_links ?? []), {
+                        predecessor_id: popup.from, kind: popup.link_kind ?? "FS", lag_days: Number(popup.lag_days ?? 0),
+                      }] } : {}),
                     },
                     t,
                   );
@@ -2812,33 +3379,27 @@ export default function Planner() {
                     },
                   );
                 } else if (popup.kind === "module") {
-                  setBusy(true);
                   const mode = popup.source_mode || "url";
-                  const descParts = [
-                    mode === "file"
-                      ? `Файл: ${popup.file_name || "manifest.json"}`
-                      : mode === "catalog"
-                        ? `Модификация: ${popup.catalog_id || popup.name}`
-                        : `Связь: ${popup.endpoint || "не указана"} (${popup.protocol || "REST"})`,
-                    popup.description,
-                  ].filter(Boolean);
+                  if (mode === "file" && !popup.file_name) return;
+                  setBusy(true);
                   api(`/projects/${pid}/modules`, "POST", {
                     name: popup.name,
                     kind: popup.module_kind || "custom",
-                    description: descParts.join(" · "),
+                    description: popup.description || "",
                     config: {
                       source_mode: mode,
                       endpoint: popup.endpoint || "",
                       protocol: popup.protocol || "REST",
-                      file_name: popup.file_name || "",
+                      file_name: mode === "file" ? popup.file_name : "",
                     },
                   })
-                    .then(() => api(`/projects/${pid}/schedule`))
-                    .then((data) => {
-                      applyPlan(data);
+                    .then((module: ProjectModule) => {
+                      setPlan((current) => current?.project_id === pid
+                        ? { ...current, modules: [...current.modules, module] }
+                        : current);
                       setPopup(null);
                       setView("modules");
-                      setNotice("Модуль установлен и подключён");
+                      setNotice("Настройки модуля сохранены");
                     })
                     .catch((err) => setError((err as Error).message))
                     .finally(() => setBusy(false));
@@ -2851,6 +3412,7 @@ export default function Planner() {
                   ).then((p) => {
                     if (p) {
                       setProjects((old) => [...old, p]);
+                      setGraphId(null);
                       setPid(p.id);
                       setView("gantt");
                     }
@@ -2876,10 +3438,20 @@ export default function Planner() {
                       ))}
                     </select>
                   </label>
-                  <div className="link-description">
-                    <ArrowRight size={18} /> После окончания этой работы
-                    начинается следующая
-                  </div>
+                  {plan?.cpm ? <div className="editor-grid">
+                    <label>Тип зависимости
+                      <select name="dependency_kind" value={popup.link_kind ?? "FS"}
+                        onChange={(e) => setPopup({ ...popup, link_kind: e.target.value })}>
+                        {Object.entries(LINK_LABELS).map(([kind, label]) => <option key={kind} value={kind}>{kind} · {label}</option>)}
+                      </select>
+                    </label>
+                    <label>Лаг, календарных дней
+                      <input name="dependency_lag" type="number" min={-3650} max={3650} step={1} required value={popup.lag_days ?? 0}
+                        onChange={(e) => setPopup({ ...popup, lag_days: e.target.value })} />
+                    </label>
+                  </div> : <div className="link-description">
+                    <ArrowRight size={18} /> После окончания этой работы начинается следующая
+                  </div>}
                   <label>
                     Следующая работа
                     <select
@@ -2900,17 +3472,18 @@ export default function Planner() {
               ) : popup.kind === "module" ? (
                 <>
                   <label>
-                    Способ установки / модификации
+                    Источник настроек
                     <select
                       name="source_mode"
                       value={popup.source_mode || "url"}
                       onChange={(e) =>
-                        setPopup({ ...popup, source_mode: e.target.value })
+                        setPopup({ ...popup, source_mode: e.target.value, endpoint: "", protocol: "REST",
+                          file_name: "", file_error: "", catalog_id: "" })
                       }
                     >
                       <option value="url">Связь по URL / API / RTSP (внешний сервис)</option>
-                      <option value="file">Загрузить файл модуля (.json / .zip / .wasm)</option>
-                      <option value="catalog">Установить готовую модификацию КСГ</option>
+                      <option value="file">Импортировать манифест JSON</option>
+                      <option value="catalog">Выбрать шаблон подключения</option>
                     </select>
                   </label>
 
@@ -2920,6 +3493,7 @@ export default function Planner() {
                       <select
                         name="catalog_preset"
                         value={popup.catalog_id || ""}
+                        required
                         onChange={(e) => {
                           const presets: Record<string, { name: string; kind: string; endpoint: string; protocol: string }> = {
                             cameras: { name: "Видеонаблюдение RTSP (Камеры)", kind: "cv", endpoint: "rtsp://cameras.local:554/stream1", protocol: "RTSP" },
@@ -2937,6 +3511,8 @@ export default function Planner() {
                               endpoint: p.endpoint,
                               protocol: p.protocol,
                             });
+                          } else {
+                            setPopup({ ...popup, catalog_id: "", endpoint: "" });
                           }
                         }}
                       >
@@ -2951,21 +3527,49 @@ export default function Planner() {
 
                   {(popup.source_mode || "url") === "file" && (
                     <label>
-                      Файл пакета модуля
+                      Манифест модуля
                       <input
                         type="file"
-                        accept=".json,.zip,.wasm,.js,.py"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (!f) return;
-                          const cleanName = f.name.replace(/\.[^.]+$/, "");
-                          setPopup({
-                            ...popup,
-                            file_name: f.name,
-                            name: popup.name || cleanName,
-                          });
+                        accept=".json,application/json"
+                        required
+                        onChange={async (e) => {
+                          const input = e.currentTarget;
+                          const file = input.files?.[0];
+                          setPopup({ ...popup, file_name: "", file_error: "", endpoint: "", protocol: "REST" });
+                          if (!file) return;
+                          try {
+                            if (!file.name.toLowerCase().endsWith(".json") || file.size > 16_384) {
+                              throw new Error("Выберите файл JSON размером до 16 КБ.");
+                            }
+                            const manifest: unknown = JSON.parse(await file.text());
+                            if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+                              throw new Error("Манифест должен содержать объект JSON.");
+                            }
+                            const fields = manifest as Record<string, unknown>;
+                            const kind = fields.kind;
+                            if (kind !== undefined && !["cv", "gnss", "telemetry", "reports", "custom"].some((value) => value === kind)) {
+                              throw new Error("Неизвестная категория модуля.");
+                            }
+                            setPopup((current) => {
+                              if (current?.kind !== "module" || !input.isConnected || input.files?.[0] !== file) return current;
+                              return {
+                                ...current,
+                                file_name: file.name,
+                                name: typeof fields.name === "string" ? fields.name : current.name || file.name.replace(/\.json$/i, ""),
+                                module_kind: kind ?? current.module_kind,
+                                description: typeof fields.description === "string" ? fields.description : current.description,
+                                endpoint: typeof fields.endpoint === "string" ? fields.endpoint : "",
+                                protocol: typeof fields.protocol === "string" ? fields.protocol : "REST",
+                              };
+                            });
+                          } catch (reason) {
+                            setPopup((current) => current?.kind === "module" && input.isConnected && input.files?.[0] === file
+                              ? { ...current, file_error: reason instanceof SyntaxError ? "Некорректный JSON." : (reason as Error).message }
+                              : current);
+                          }
                         }}
                       />
+                      {popup.file_error && <small role="alert">{popup.file_error}</small>}
                       {popup.file_name && (
                         <small style={{ color: "#16a34a" }}>
                           Выбран файл: {popup.file_name}
@@ -3011,6 +3615,7 @@ export default function Planner() {
                     Название модуля
                     <input
                       name="module_name"
+                      maxLength={150}
                       placeholder="Например, Камеры ПК 105–110"
                       value={popup.name}
                       onChange={(e) =>
@@ -3036,10 +3641,10 @@ export default function Planner() {
                     </select>
                   </label>
                   <label>
-                    Комментарий / ключ доступа (опционально)
+                    Комментарий
                     <input
                       name="module_desc"
-                      placeholder="Токен, порт или заметка"
+                      maxLength={500}
                       value={popup.description || ""}
                       onChange={(e) =>
                         setPopup({ ...popup, description: e.target.value })
@@ -3095,7 +3700,7 @@ export default function Planner() {
                     : popup.kind === "calculate"
                       ? "Рассчитать сроки"
                       : popup.kind === "module"
-                        ? "Подключить модуль"
+                        ? "Сохранить настройки"
                         : "Создать график"}
               </button>
             </form>

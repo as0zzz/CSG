@@ -1,3 +1,8 @@
+export function graphPath(path: string, graphId?: string | null) {
+  if (!graphId) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}graph=${encodeURIComponent(graphId)}`;
+}
+
 export async function api(path: string, method = "GET", body?: unknown) {
   const response = await fetch("/api" + path, {
     method,

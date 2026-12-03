@@ -18,7 +18,10 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
-import { Task, analyze, dateLabel, day, iso, sorted } from "./schedule";
+import { CpmAnalysis, ProjectCalendar, Task, WbsNode, analyze, dateLabel, day, iso, sorted } from "./schedule";
+import { resourceLoad } from "./resourceLoad";
+import FinancialAnalysis from "./FinancialAnalysis";
+import { activeWbsRows, wbsForecast } from "./wbs";
 
 export type TableColumnKey = "cost" | "volume" | "hours" | "float" | "resource";
 
@@ -147,15 +150,21 @@ export function fmtMoneyShort(val: number): string {
 }
 
 export function taskCostPlan(t: Task): number {
-  return t.cost_plan ?? Math.max(150000, t.duration_days * 180000);
+  return t.cost_plan === undefined ? Math.max(150000, t.duration_days * 180000) : t.cost_plan ?? 0;
 }
 
 export function taskCostActual(t: Task): number {
-  if (t.cost_actual !== undefined) return t.cost_actual;
+  if (t.cost_actual !== undefined) return t.cost_actual ?? 0;
   return Math.round(taskCostPlan(t) * ((t.progress_pct || 0) / 100));
 }
 
 export function taskResource(t: Task): { name: string; units: number } {
+  if (t.resource_assignments) {
+    return {
+      name: t.resource_assignments.map((item) => item.name).join(", ") || "—",
+      units: t.resource_assignments[0]?.intensity ?? 0,
+    };
+  }
   return {
     name: t.resource_name || t.section || "Общестрой",
     units: t.resource_units ?? 1,
@@ -319,6 +328,10 @@ interface ZoneProps {
   projectName: string;
   projectStart: string;
   tasks: Task[];
+  wbs?: WbsNode[];
+  cpm?: CpmAnalysis;
+  calendars?: ProjectCalendar[];
+  financialScope?: { projectId: string; graphId: string | null; refresh?: unknown };
   panels: PanelState[];
   onTogglePanel: (key: PanelKey) => void;
   onMovePanel: (key: PanelKey, dir: "up" | "down") => void;
@@ -332,6 +345,10 @@ export function SpiderPanelsZone({
   projectName,
   projectStart,
   tasks,
+  wbs,
+  cpm: evaluatedTiming,
+  calendars,
+  financialScope,
   panels,
   onTogglePanel,
   onMovePanel,
@@ -395,11 +412,11 @@ export function SpiderPanelsZone({
 
   const cpm = useMemo(() => {
     try {
-      return analyze(ordered);
+      return analyze(ordered, evaluatedTiming);
     } catch {
       return null;
     }
-  }, [ordered]);
+  }, [ordered, evaluatedTiming]);
 
   const latestRef = useRef({ ordered, cpm });
   latestRef.current = { ordered, cpm };
@@ -484,7 +501,7 @@ export function SpiderPanelsZone({
     if (!groups.has(sec)) groups.set(sec, []);
     groups.get(sec)!.push(t);
   });
-  const phases = Array.from(groups.entries()).map(([name, items]) => {
+  function summarizePhase(name: string, items: Task[]) {
     const start = Math.min(...items.map((i) => day(i.start_date)));
     const end = Math.max(...items.map((i) => day(i.end_date)));
     const costPlan = items.reduce((s, i) => s + taskCostPlan(i), 0);
@@ -509,9 +526,17 @@ export function SpiderPanelsZone({
       workDays,
       costPlan,
       costActual,
+      priced: items.filter((item) => item.cost_plan !== null).length,
       progress: avgProgress,
     };
-  });
+  }
+  const phases = Array.from(groups, ([name, items]) => summarizePhase(name, items));
+  const outline = activeWbsRows(wbs ?? []);
+  const assigned = wbsForecast(outline, ordered).groups;
+  const wbsPhases = outline.length ? [
+    ...outline.map(({ node, code }) => ({ name: `${code} · ${node.name}`, items: assigned.get(node.id) ?? [] })),
+    { name: "Работы без элемента ИСР", items: assigned.get(null) ?? [] },
+  ].filter(({ items }) => items.length).map(({ name, items }) => summarizePhase(name, items)) : phases;
 
   const projectSummary = {
     startDate: iso(bounds.minDay),
@@ -519,6 +544,7 @@ export function SpiderPanelsZone({
     durationDays: bounds.span,
     workDays: ordered.reduce((s, t) => s + t.duration_days, 0),
     costPlan: phases.reduce((s, p) => s + p.costPlan, 0),
+    priced: phases.reduce((s, p) => s + p.priced, 0),
     costActual: phases.reduce((s, p) => s + p.costActual, 0),
     ev: ordered.reduce(
       (s, t) => s + taskCostPlan(t) * ((t.progress_pct || 0) / 100),
@@ -530,6 +556,10 @@ export function SpiderPanelsZone({
     projectSummary.costPlan > 0
       ? Math.round((projectSummary.ev / projectSummary.costPlan) * 100)
       : 0;
+  function labeledCost(cost: number, priced: number, count: number) {
+    if (!priced) return "—";
+    return fmtMoney(cost) + (priced === count ? "" : ` · ${priced}/${count} работ`);
+  }
 
   const renderBody = (key: PanelKey) => {
     if (key === "wbsTable") {
@@ -561,7 +591,7 @@ export function SpiderPanelsZone({
                 <td>{dateLabel(projectSummary.endDate)}</td>
                 <td>{projectSummary.durationDays}</td>
                 <td>{projectSummary.workDays * 8}</td>
-                <td>{fmtMoney(projectSummary.costPlan)}</td>
+                <td>{labeledCost(projectSummary.costPlan, projectSummary.priced, ordered.length)}</td>
                 <td>—</td>
                 <td>—</td>
                 <td>0</td>
@@ -579,7 +609,7 @@ export function SpiderPanelsZone({
                   </div>
                 </td>
               </tr>
-              {phases.map((phase, pIdx) => {
+              {wbsPhases.map((phase, pIdx) => {
                 const isCollapsed = !!collapsed[phase.name];
                 const leftPct =
                   ((day(phase.startDate) - bounds.minDay) / bounds.span) * 100;
@@ -615,7 +645,7 @@ export function SpiderPanelsZone({
                       <td>{dateLabel(phase.endDate)}</td>
                       <td>{phase.durationDays}</td>
                       <td>{phase.workDays * 8}</td>
-                      <td>{fmtMoney(phase.costPlan)}</td>
+                      <td>{labeledCost(phase.costPlan, phase.priced, phase.items.length)}</td>
                       <td>—</td>
                       <td>—</td>
                       <td>—</td>
@@ -642,7 +672,7 @@ export function SpiderPanelsZone({
                         const tLeft =
                           ((day(t.start_date) - bounds.minDay) / bounds.span) *
                           100;
-                        const tWidth = (t.duration_days / bounds.span) * 100;
+                        const tWidth = ((day(t.end_date) - day(t.start_date) + 1) / bounds.span) * 100;
                         const isCrit = cpm?.critical.has(t.id);
                         const fl = cpm?.totalFloat.get(t.id) ?? 0;
                         return (
@@ -660,7 +690,7 @@ export function SpiderPanelsZone({
                             <td>{dateLabel(t.end_date)}</td>
                             <td>{t.duration_days}</td>
                             <td>{t.duration_days * 8}</td>
-                            <td>{fmtMoney(taskCostPlan(t))}</td>
+                            <td>{t.cost_plan === null ? "—" : fmtMoney(taskCostPlan(t))}</td>
                             <td>
                               {t.volume.toLocaleString("ru-RU")} {t.unit}
                             </td>
@@ -707,12 +737,12 @@ export function SpiderPanelsZone({
             <div className="wbs-card-meta">
               {dateLabel(projectSummary.startDate)} –{" "}
               {dateLabel(projectSummary.endDate)} · {projectSummary.durationDays}{" "}
-              дн. · {fmtMoney(projectSummary.costPlan)} · Готовность:{" "}
+              дн. · {labeledCost(projectSummary.costPlan, projectSummary.priced, ordered.length)} · Готовность:{" "}
               {projectSummary.progress}%
             </div>
           </div>
           <div className="wbs-phases-grid">
-            {phases.map((phase) => (
+            {wbsPhases.map((phase) => (
               <div
                 key={phase.name}
                 className="wbs-phase-col"
@@ -725,7 +755,7 @@ export function SpiderPanelsZone({
                     {phase.durationDays} дн.
                   </div>
                   <div className="wbs-card-meta">
-                    {fmtMoney(phase.costPlan)} · {phase.progress}%
+                    {labeledCost(phase.costPlan, phase.priced, phase.items.length)} · {phase.progress}%
                   </div>
                 </div>
                 <div className="wbs-tasks-stack">
@@ -807,7 +837,8 @@ export function SpiderPanelsZone({
 
     if (key === "resources") {
       const byRes = new Map<string, number[]>();
-      ordered.forEach((t) => {
+      const persisted = ordered.some((task) => task.resource_assignments !== undefined);
+      if (!persisted) ordered.forEach((t) => {
         const { name, units } = taskResource(t);
         if (!byRes.has(name)) byRes.set(name, Array(bounds.span).fill(0));
         const arr = byRes.get(name)!;
@@ -815,32 +846,39 @@ export function SpiderPanelsZone({
         const eIdx = Math.min(bounds.span - 1, day(t.end_date) - bounds.minDay);
         for (let i = sIdx; i <= eIdx; i++) arr[i] += units;
       });
-      const resourceRows = Array.from(byRes.entries()).map(([name, daily]) => ({
-        name,
-        daily,
-        max: Math.max(1, ...daily),
-        hasOverload: daily.some((v) => v > 1.001),
-      }));
+      const input = persisted ? resourceLoad(ordered, calendars ?? [], bounds.minDay, bounds.span)
+        : Array.from(byRes, ([name, daily]) => ({ key: name, name, daily, unit: "", limit: () => 1 }));
+      const resourceRows = input.map((row) => {
+        const limits = row.daily.map((_, idx) => row.limit(bounds.minDay + idx));
+        const overload = row.daily.map((value, idx) => {
+          const limit = limits[idx];
+          return limit !== null && value > limit + 0.0001;
+        });
+        return { ...row, max: row.daily.reduce((peak, value) => Math.max(peak, value), 0),
+          limits, overload, hasOverload: overload.some(Boolean) };
+      });
       return (
         <div className="res-list">
+          {!resourceRows.length && <p className="ksg-empty">В графике нет назначений ресурсов.</p>}
           {resourceRows.map((res) => (
-            <div key={res.name} className="res-row">
+            <div key={res.key} className="res-row">
               <div className="res-label">
                 <strong>{res.name}</strong>
                 <span>
-                  Пик: {res.max.toFixed(2)}{" "}
+                  Пик: {res.max.toFixed(2)} {res.unit}{" "}
                   {res.hasOverload && <em className="overload-tag">Перегруз</em>}
                 </span>
               </div>
               <div className="res-bars">
                 {res.daily.map((val, idx) => {
                   const h = Math.min(100, (val / Math.max(1, res.max)) * 100);
-                  const overload = val > 1.001;
+                  const overload = res.overload[idx];
+                  const limit = res.limits[idx];
                   return (
                     <div
                       key={idx}
                       className="res-bar-cell"
-                      title={`${dateLabel(iso(bounds.minDay + idx))}: ${val.toFixed(2)}`}
+                      title={`${dateLabel(iso(bounds.minDay + idx))}: ${val.toFixed(2)} ${res.unit}${limit === null ? "" : ` из ${limit.toFixed(2)}`}`}
                     >
                       <div
                         className={`res-bar-fill ${overload ? "over" : val > 0 ? "busy" : ""}`}
@@ -857,6 +895,9 @@ export function SpiderPanelsZone({
     }
 
     if (key === "scurve") {
+      if (financialScope) {
+        return <FinancialAnalysis key={`${financialScope.projectId}:${financialScope.graphId ?? ""}`} {...financialScope} compact />;
+      }
       const days: { pv: number; ev: number; ac: number }[] = [];
       let cumPv = 0;
       let cumEv = 0;
@@ -982,6 +1023,13 @@ export function SpiderPanelsZone({
       );
     }
 
+    if (mcMetric === "cost" && projectSummary.priced < ordered.length) {
+      return <div className="ksg-empty">
+        <p>Для прогноза стоимости нужны ставки по всем работам.</p>
+        <button className="ksg-button" onClick={() => { setMcMetric("duration"); setMcTargetInput(""); }}>Прогноз длительности</button>
+      </div>;
+    }
+
     // montecarlo (использует стабильный кэш mcDist)
     const { runs, samples, bins, maxCount, min, max, p50, p80, p90 } = mcDist;
     const baseVal =
@@ -1007,7 +1055,7 @@ export function SpiderPanelsZone({
               }}
             >
               <option value="duration">Длительность (дни)</option>
-              <option value="cost">Общая стоимость (руб.)</option>
+              <option value="cost" disabled={projectSummary.priced < ordered.length}>Общая стоимость (руб.)</option>
             </select>
           </label>
           <label>
