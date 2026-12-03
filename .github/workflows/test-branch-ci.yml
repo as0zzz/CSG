@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r backend/requirements.txt
-      - run: python -m unittest discover -s tests -p 'test_schedule_read_contract.py' -v
+      - run: python -m unittest discover -s tests -p 'test_schedule*.py' -v
         working-directory: backend
   frontend:
     runs-on: ubuntu-latest
