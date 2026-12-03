@@ -160,6 +160,8 @@ export default function Planner() {
         .includes(query.toLocaleLowerCase()),
     );
   const editable = !!plan?.editable;
+  const serverCapabilities = (plan as (Schedule & { capabilities?: Record<string, boolean> }) | null)?.capabilities;
+  const persistedSchedule = serverCapabilities?.accepted_progress === true;
   const minimum = tasks.length
     ? Math.min(...tasks.map((t) => day(t.start_date)))
     : day(plan?.project.start_date || nowDate());
@@ -855,6 +857,9 @@ export default function Planner() {
             <div className="board-heading">
               <div className="board-title-group">
                 <h1>{plan.project.name}</h1>
+                  {serverCapabilities?.costs === false && (
+                    <p className="editor-help">Стоимость и ресурсы в аналитике пока оценочные, не подтверждены учётными данными.</p>
+                  )}
                 <div className="board-stats-chips">
                   <span className="stats-chip">{tasks.length} работ</span>
                   <span className="stats-chip">{duration} дн.</span>
@@ -872,7 +877,7 @@ export default function Planner() {
                       description: "",
                     })
                   }
-                  disabled={!editable}
+                  disabled={!editable || serverCapabilities?.modules === false}
                 >
                   <Plus size={15} />
                   Новый модуль
@@ -1288,7 +1293,7 @@ export default function Planner() {
                                   .join(", ") || "—"}
                               </span>
                               <span className="task-progress" style={{color: t.progress_pct >= 100 ? '#16a34a' : t.progress_pct > 0 ? '#2563eb' : '#94a3b8'}}>
-                                {t.progress_pct}%
+                                {t.progress_pct == null ? '—' : `${t.progress_pct}%`}
                               </span>
                               {extraCols.cost && (
                                 <span className="task-extra" title={`План: ${taskCostPlan(t).toLocaleString("ru-RU")} ₽`}>
@@ -1752,8 +1757,11 @@ export default function Planner() {
 
             {/* ═══════════ КАРТА УЧАСТКОВ (ИНТЕРАКТИВНАЯ Ж/Д КАРТА) ═══════════ */}
             {view === "linear" && (() => {
-              const pkMin = plan.project.pk_start || 10000;
-              const pkMax = plan.project.pk_end || 12000;
+              if (persistedSchedule && (plan.project.pk_start == null || plan.project.pk_end == null)) {
+                return <section className="ksg-empty">Для проекта не задана железнодорожная ось.</section>;
+              }
+              const pkMin = plan.project.pk_start ?? 10000;
+              const pkMax = plan.project.pk_end ?? 12000;
               const pkRange = Math.max(100, pkMax - pkMin);
               const fmtPk = (m: number) => `${Math.floor(m / 100)}+${String(m % 100).padStart(2, "0")}`;
 
@@ -1790,7 +1798,8 @@ export default function Planner() {
 
               const segData = segments.map((seg) => {
                 const segTasks = tasks.filter(
-                  (t) => (t.pk_start ?? pkMin) < seg.end && (t.pk_end ?? pkMax) > seg.start,
+                  (t) => (!persistedSchedule || (t.pk_start != null && t.pk_end != null)) &&
+                    (t.pk_start ?? pkMin) < seg.end && (t.pk_end ?? pkMax) > seg.start,
                 );
                 const pct = segTasks.length
                   ? Math.round(segTasks.reduce((acc, t) => acc + (t.progress_pct || 0), 0) / segTasks.length)
@@ -2053,7 +2062,7 @@ export default function Planner() {
                                 <b>{t.progress_pct || 0}%</b>
                               </td>
                               <td className="seg-actions">
-                                {editable && t.progress_pct < 100 && (
+                                {editable && !persistedSchedule && t.progress_pct < 100 && (
                                   <button
                                     className="ksg-button compact"
                                     onClick={() => void updateSegTaskProgress(t, (t.progress_pct || 0) + 10)}
@@ -2088,6 +2097,9 @@ export default function Planner() {
 
             {/* ═══════════ АЛЕРТЫ ═══════════ */}
             {view === "alerts" && (() => {
+              if (serverCapabilities?.alerts === false) {
+                return <section className="ksg-empty">Серверный расчёт оповещений пока не подключён.</section>;
+              }
               const alerts: Alert[] = plan.alerts || [];
               const criticalAlerts = alerts.filter(a => a.level === 'critical');
               const warningAlerts = alerts.filter(a => a.level === 'warning');
@@ -2147,6 +2159,9 @@ export default function Planner() {
 
             {/* ═══════════ ПЛЕЙБЭК ═══════════ */}
             {view === "playback" && (() => {
+              if (serverCapabilities?.playback === false) {
+                return <section className="ksg-empty">Плейбэк графика пока не подключён к FastAPI. Запись и выгрузка событий доступны в чёрном ящике.</section>;
+              }
               const viewSnapshot = async (sid: string) => {
                 try {
                   const snap = await api(`/projects/${pid}/playback/snapshots/${sid}`);
@@ -2228,6 +2243,9 @@ export default function Planner() {
 
             {/* ═══════════ МОДУЛИ ═══════════ */}
             {view === "modules" && (() => {
+              if (serverCapabilities?.modules === false) {
+                return <section className="ksg-empty">Управление модулями пока не подключено к FastAPI.</section>;
+              }
               const mods: ProjectModule[] = plan.modules || [];
               const toggleModule = async (modId: string) => {
                 try {
@@ -2444,16 +2462,18 @@ export default function Planner() {
                 {
                   code: editor.code,
                   title: editor.title,
-                  section: editor.section || "Прочие",
                   start_date: editor.start_date,
                   duration_days: Number(editor.duration_days),
                   predecessor_ids: editor.predecessor_ids,
                   version: editor.version,
-                  pk_start: Number(editor.pk_start ?? 10000),
-                  pk_end: Number(editor.pk_end ?? 10100),
-                  progress_pct: Number(editor.progress_pct ?? 0),
-                  unit: editor.unit || "м",
-                  volume: Number(editor.volume ?? 0),
+                  ...(!persistedSchedule ? {
+                    section: editor.section || "Прочие",
+                    pk_start: Number(editor.pk_start ?? 10000),
+                    pk_end: Number(editor.pk_end ?? 10100),
+                    progress_pct: Number(editor.progress_pct ?? 0),
+                    unit: editor.unit || "м",
+                    volume: Number(editor.volume ?? 0),
+                  } : {}),
                 },
                 original,
               );
@@ -2532,6 +2552,7 @@ export default function Planner() {
               </b>
             </div>
             <label>Предшествующие работы</label>
+            {persistedSchedule && <p className="editor-help">Секция, пикетаж, объём и принятый факт доступны только для просмотра в этой карточке. Изменение — в контуре стройконтроля.</p>}
             <div className="editor-grid">
               <label>
                 Секция
@@ -2541,7 +2562,7 @@ export default function Planner() {
                   onChange={(e) =>
                     setEditor({ ...editor, section: e.target.value })
                   }
-                  disabled={!editable}
+                  disabled={!editable || persistedSchedule}
                 >
                   {["Подготовка", "Земляные работы", "Верхнее строение пути", "СЦБ и связь", "Контроль и приёмка", "Прочие"].map(s => (
                     <option key={s} value={s}>{s}</option>
@@ -2555,12 +2576,12 @@ export default function Planner() {
                   type="number"
                   min={0}
                   max={100}
-                  step={5}
-                  value={editor.progress_pct ?? 0}
+                  step="any"
+                  value={editor.progress_pct ?? (persistedSchedule ? "" : 0)}
                   onChange={(e) =>
                     setEditor({ ...editor, progress_pct: e.target.value })
                   }
-                  disabled={!editable}
+                  disabled={!editable || persistedSchedule}
                 />
               </label>
             </div>
@@ -2572,11 +2593,11 @@ export default function Planner() {
                   type="number"
                   min={0}
                   step={100}
-                  value={editor.pk_start ?? 10000}
+                  value={editor.pk_start ?? (persistedSchedule ? "" : 10000)}
                   onChange={(e) =>
                     setEditor({ ...editor, pk_start: e.target.value })
                   }
-                  disabled={!editable}
+                  disabled={!editable || persistedSchedule}
                 />
               </label>
               <label>
@@ -2586,11 +2607,11 @@ export default function Planner() {
                   type="number"
                   min={0}
                   step={100}
-                  value={editor.pk_end ?? 10100}
+                  value={editor.pk_end ?? (persistedSchedule ? "" : 10100)}
                   onChange={(e) =>
                     setEditor({ ...editor, pk_end: e.target.value })
                   }
-                  disabled={!editable}
+                  disabled={!editable || persistedSchedule}
                 />
               </label>
             </div>
@@ -2603,7 +2624,7 @@ export default function Planner() {
                   onChange={(e) =>
                     setEditor({ ...editor, unit: e.target.value })
                   }
-                  disabled={!editable}
+                  disabled={!editable || persistedSchedule}
                   maxLength={10}
                 />
               </label>
@@ -2617,7 +2638,7 @@ export default function Planner() {
                   onChange={(e) =>
                     setEditor({ ...editor, volume: e.target.value })
                   }
-                  disabled={!editable}
+                  disabled={!editable || persistedSchedule}
                 />
               </label>
             </div>
