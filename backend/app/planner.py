@@ -9,7 +9,7 @@ from pydantic import Field
 from sqlalchemy import select, func
 from sqlalchemy.dialects.postgresql import insert
 from .db import session, Session
-from .models import Work, Project, Dependency, Contractor, Membership, User, TraceSession, TraceEvent, uid
+from .models import Work, Project, Dependency, Contractor, Membership, User, TraceSession, TraceEvent, Axis, Progress, uid
 from .schemas import Input
 from .security import current, membership, contractor_only
 from .services import fail, dump, event
@@ -72,7 +72,7 @@ def scrub(value, depth=0):
     return value
 
 
-def snapshot(db, pid, user):
+def snapshot(db, pid, user, *, detailed=False):
     member = membership(db, user, pid)
     query = select(Work).where(Work.project_id == pid, Work.archived == False).order_by(Work.code)
     if contractor_only(member):
@@ -84,8 +84,49 @@ def snapshot(db, pid, user):
     tasks = [{'id': w.id, 'code': w.code, 'title': w.title, 'start_date': w.start_date.isoformat(),
               'end_date': w.end_date.isoformat(), 'duration_days': (w.end_date - w.start_date).days + 1,
               'predecessor_ids': [d.predecessor for d in links if d.successor == w.id], 'version': w.version} for w in works]
-    return {'schema_version': 1, 'project_id': pid, 'tasks': tasks,
+    data = {'schema_version': 1, 'project_id': pid, 'tasks': tasks,
             'links': [{'id': d.id, 'from': d.predecessor, 'to': d.successor} for d in links]}
+    if not detailed:
+        # Keep the existing behavior/JSONL snapshot contract unchanged.
+        return data
+
+    # Aggregate accepted volumes in one query, restricted to visible project works.
+    accepted = dict(db.execute(select(Progress.work_id, func.sum(Progress.delta))
+        .where(Progress.project_id == pid, Progress.work_id.in_(ids))
+        .group_by(Progress.work_id)).all()) if ids else {}
+    for task, work in zip(tasks, works):
+        task.update(schedule_task_details(work, accepted.get(work.id, 0)))
+
+    axes_query = select(Axis).where(Axis.project_id == pid)
+    if contractor_only(member):
+        axes_query = axes_query.where(Axis.id.in_({w.axis_id for w in works if w.axis_id}))
+    axes = list(db.scalars(axes_query))
+    data.update(schema_version=2,
+                pk_start=min((a.start_m for a in axes), default=None),
+                pk_end=max((a.end_m for a in axes), default=None),
+                alerts=[], modules=[],
+                capabilities={'accepted_progress': True, 'alerts': False,
+                              'modules': False, 'playback': False,
+                              'costs': False, 'resource_assignments': False})
+    return data
+
+
+def schedule_task_details(work, accepted_volume):
+    """Project persisted construction data into the planner's read contract."""
+    planned = float(work.planned)
+    actual = float(accepted_volume or 0)
+    return {
+        'section': work.section,
+        'pk_start': work.start_m if work.linear else None,
+        'pk_end': work.end_m if work.linear else None,
+        'unit': work.unit,
+        'volume': planned,
+        'actual_volume': actual,
+        'progress_pct': round(actual / planned * 100, 2) if planned > 0 else None,
+        'status': work.status,
+        'actual_start': work.actual_start.isoformat() if work.actual_start else None,
+        'actual_end': work.actual_end.isoformat() if work.actual_end else None,
+    }
 
 
 def topo(tasks, predecessors):
@@ -148,11 +189,12 @@ def mutation_record(db, user, pid, context, kind, payload, result):
 
 @router.get('/schedule')
 def get_schedule(pid: str, db=Depends(session), user=Depends(current)):
-    data = snapshot(db, pid, user)
+    data = snapshot(db, pid, user, detailed=True)
     member = membership(db, user, pid)
     project = db.get(Project, pid)
     return {**data, 'project': {'id': pid, 'name': project.name, 'code': project.code,
-                              'start_date': project.start_date.isoformat()},
+                              'start_date': project.start_date.isoformat(),
+                              'pk_start': data['pk_start'], 'pk_end': data['pk_end']},
             'editable': 'Planner' in member.roles}
 
 
