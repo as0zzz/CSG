@@ -162,6 +162,8 @@ export default function Planner() {
   const editable = !!plan?.editable;
   const serverCapabilities = (plan as (Schedule & { capabilities?: Record<string, boolean> }) | null)?.capabilities;
   const persistedSchedule = serverCapabilities?.accepted_progress === true;
+  const detailsEditable = serverCapabilities?.task_details_edit === true;
+  const axes = (plan as (Schedule & { axes?: { id: string; name: string; path: string; start_m: number; end_m: number }[] }) | null)?.axes ?? [];
   const minimum = tasks.length
     ? Math.min(...tasks.map((t) => day(t.start_date)))
     : day(plan?.project.start_date || nowDate());
@@ -386,7 +388,7 @@ export default function Planner() {
     setSelected(t.id);
     void record("selection.change", { task_id: t.id, code: t.code });
     if (edit) {
-      setEditor({ ...inputTask(t), id: t.id });
+      setEditor({ ...t, ...inputTask(t), id: t.id });
       setError("");
     }
   }
@@ -403,6 +405,7 @@ export default function Planner() {
       duration_days: 1,
       predecessor_ids: [],
       version: 1,
+      ...(persistedSchedule ? { section: "Основные работы", unit: "шт", volume: 1, axis_id: null, pk_start: null, pk_end: null } : {}),
     });
     setError("");
     void record("ui.click", {
@@ -954,12 +957,19 @@ export default function Planner() {
                     onClick={() => {
                       if (!undo) return;
                       const current = byId.get(undo.id);
+                      if (current && current.version !== undo.version + 1) {
+                        setError("Работа изменилась после последнего действия. Отмена недоступна.");
+                        return;
+                      }
                       if (current)
                         void mutate(
                           "task.undo",
                           `/schedule/tasks/${undo.id}`,
                           "PUT",
-                          { ...inputTask(undo), version: current.version },
+                          { ...inputTask(undo), version: current.version,
+                            ...(detailsEditable ? { section: undo.section, unit: undo.unit, volume: undo.volume,
+                              axis_id: (undo as Task & { axis_id?: string | null }).axis_id ?? null,
+                              pk_start: undo.pk_start ?? null, pk_end: undo.pk_end ?? null } : {}) },
                           current,
                         );
                     }}
@@ -2473,6 +2483,13 @@ export default function Planner() {
                     progress_pct: Number(editor.progress_pct ?? 0),
                     unit: editor.unit || "м",
                     volume: Number(editor.volume ?? 0),
+                  } : detailsEditable ? {
+                    section: editor.section,
+                    unit: editor.unit,
+                    volume: Number(editor.volume),
+                    axis_id: editor.axis_id || null,
+                    pk_start: editor.axis_id ? Number(editor.pk_start) : null,
+                    pk_end: editor.axis_id ? Number(editor.pk_end) : null,
                   } : {}),
                 },
                 original,
@@ -2552,11 +2569,15 @@ export default function Planner() {
               </b>
             </div>
             <label>Предшествующие работы</label>
-            {persistedSchedule && <p className="editor-help">Секция, пикетаж, объём и принятый факт доступны только для просмотра в этой карточке. Изменение — в контуре стройконтроля.</p>}
+            {persistedSchedule && <p className="editor-help">{detailsEditable ? "Процент выполнения рассчитывается по принятому факту. Изменение факта — в стройконтроле." : "Дополнительные атрибуты доступны только для просмотра."}</p>}
             <div className="editor-grid">
               <label>
                 Секция
-                <select
+                {persistedSchedule ? <input
+                  name="section" value={editor.section ?? ""} maxLength={200} required
+                  onChange={(e) => setEditor({ ...editor, section: e.target.value })}
+                  disabled={!editable || !detailsEditable}
+                /> : <select
                   name="section"
                   value={editor.section || "Прочие"}
                   onChange={(e) =>
@@ -2567,7 +2588,7 @@ export default function Planner() {
                   {["Подготовка", "Земляные работы", "Верхнее строение пути", "СЦБ и связь", "Контроль и приёмка", "Прочие"].map(s => (
                     <option key={s} value={s}>{s}</option>
                   ))}
-                </select>
+                </select>}
               </label>
               <label>
                 Прогресс, %
@@ -2585,6 +2606,17 @@ export default function Planner() {
                 />
               </label>
             </div>
+            {persistedSchedule && <label>
+              Железнодорожная ось
+              <select name="axis_id" value={editor.axis_id ?? ""} disabled={!editable || !detailsEditable}
+                onChange={(e) => {
+                  const axis = axes.find(a => a.id === e.target.value);
+                  setEditor({ ...editor, axis_id: axis?.id ?? null, pk_start: axis?.start_m ?? null, pk_end: axis?.end_m ?? null });
+                }}>
+                <option value="">Нелинейная работа</option>
+                {axes.map(a => <option key={a.id} value={a.id}>{a.name} · путь {a.path}</option>)}
+              </select>
+            </label>}
             <div className="editor-grid">
               <label>
                 ПК начала
@@ -2592,12 +2624,13 @@ export default function Planner() {
                   name="pk_start"
                   type="number"
                   min={0}
-                  step={100}
+                  step={1}
                   value={editor.pk_start ?? (persistedSchedule ? "" : 10000)}
                   onChange={(e) =>
                     setEditor({ ...editor, pk_start: e.target.value })
                   }
-                  disabled={!editable || persistedSchedule}
+                  required={detailsEditable && !!editor.axis_id}
+                  disabled={!editable || (persistedSchedule && (!detailsEditable || !editor.axis_id))}
                 />
               </label>
               <label>
@@ -2606,19 +2639,23 @@ export default function Planner() {
                   name="pk_end"
                   type="number"
                   min={0}
-                  step={100}
+                  step={1}
                   value={editor.pk_end ?? (persistedSchedule ? "" : 10100)}
                   onChange={(e) =>
                     setEditor({ ...editor, pk_end: e.target.value })
                   }
-                  disabled={!editable || persistedSchedule}
+                  required={detailsEditable && !!editor.axis_id}
+                  disabled={!editable || (persistedSchedule && (!detailsEditable || !editor.axis_id))}
                 />
               </label>
             </div>
             <div className="editor-grid">
               <label>
                 Ед. измерения
-                <input
+                {persistedSchedule ? <select name="unit" value={editor.unit ?? "шт"}
+                  onChange={(e) => setEditor({ ...editor, unit: e.target.value })} disabled={!editable || !detailsEditable}>
+                  {["м", "м²", "м³", "шт", "т"].map(u => <option key={u} value={u}>{u}</option>)}
+                </select> : <input
                   name="unit"
                   value={editor.unit ?? "м"}
                   onChange={(e) =>
@@ -2626,19 +2663,21 @@ export default function Planner() {
                   }
                   disabled={!editable || persistedSchedule}
                   maxLength={10}
-                />
+                />}
               </label>
               <label>
                 Плановый объём
                 <input
                   name="volume"
                   type="number"
-                  min={0}
+                  min={persistedSchedule ? 0.001 : 0}
+                  step={0.001}
+                  required={detailsEditable}
                   value={editor.volume ?? 0}
                   onChange={(e) =>
                     setEditor({ ...editor, volume: e.target.value })
                   }
-                  disabled={!editable || persistedSchedule}
+                  disabled={!editable || (persistedSchedule && !detailsEditable)}
                 />
               </label>
             </div>
