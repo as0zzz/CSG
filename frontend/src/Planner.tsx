@@ -162,6 +162,7 @@ export default function Planner() {
   const editable = !!plan?.editable;
   const serverCapabilities = (plan as (Schedule & { capabilities?: Record<string, boolean> }) | null)?.capabilities;
   const persistedSchedule = serverCapabilities?.accepted_progress === true;
+  const alertMeta = (plan as (Schedule & { alerts_meta?: { evaluated_on: string; timezone: string; delay_threshold_pp: number; mode: string } }) | null)?.alerts_meta;
   const detailsEditable = serverCapabilities?.task_details_edit === true;
   const axes = (plan as (Schedule & { axes?: { id: string; name: string; path: string; start_m: number; end_m: number }[] }) | null)?.axes ?? [];
   const minimum = tasks.length
@@ -2121,6 +2122,7 @@ export default function Planner() {
                     <div>
                       <h2>Центр оповещений</h2>
                       <p>Автоматические уведомления о просрочках, отставании и расхождениях объёмов</p>
+                      {alertMeta && <p>Проверено на {alertMeta.evaluated_on} ({alertMeta.timezone}). Оценка отставания: равномерный план по календарным дням, порог {alertMeta.delay_threshold_pp} п.п. Это не утверждённый суточный план.</p>}
                     </div>
                     <div className="alerts-summary">
                       {criticalAlerts.length > 0 && (
@@ -2138,7 +2140,7 @@ export default function Planner() {
                     {alerts.length === 0 && (
                       <div className="ksg-empty">
                         <Check size={24} />
-                        <span>Все работы идут по графику. Нет активных оповещений.</span>
+                        <span>По действующим правилам проверки нарушений не обнаружено.</span>
                       </div>
                     )}
                     {alerts.map(a => (
@@ -2151,7 +2153,7 @@ export default function Planner() {
                           <div className="alert-level">{a.level === 'critical' ? 'КРИТИЧНО' : a.level === 'warning' ? 'ПРЕДУПРЕЖДЕНИЕ' : 'ИНФОРМАЦИЯ'} · {a.kind}</div>
                           <div className="alert-message">{a.message}</div>
                           <div className="alert-meta">
-                            Работа: <b>{byId.get(a.task_id)?.code || '—'}</b> · {a.created_at}
+                            Работа: <b>{byId.get(a.task_id)?.code || '—'}</b> · {alertMeta ? `Расчёт на ${alertMeta.evaluated_on}` : a.created_at}
                           </div>
                         </div>
                         <button className="ksg-button compact" onClick={() => {
