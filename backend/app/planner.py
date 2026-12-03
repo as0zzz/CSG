@@ -1,7 +1,8 @@
 """Focused KSG scheduling API and semantic black box. No screen/key recording."""
 import json
 from decimal import Decimal
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from uuid import UUID
 from typing import Literal
 from fastapi import APIRouter, Depends, Request, Query
@@ -14,6 +15,7 @@ from .models import Work, Project, Dependency, Contractor, Membership, User, Tra
 from .schemas import Input
 from .security import current, membership, contractor_only
 from .services import fail, dump, event, amount
+from .schedule_alerts import build_alerts, DELAY_THRESHOLD_PP
 
 router = APIRouter(prefix='/api/projects/{pid}', tags=['КСГ и чёрный ящик'])
 
@@ -244,6 +246,21 @@ def get_schedule(pid: str, db=Depends(session), user=Depends(current)):
     data = snapshot(db, pid, user, detailed=True)
     member = membership(db, user, pid)
     project = db.get(Project, pid)
+    try:
+        project_timezone = ZoneInfo(project.timezone)
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        project_timezone = timezone.utc
+    as_of = datetime.now(project_timezone).date()
+    # Only use the already permission-filtered tasks and dependencies.
+    data['alerts'] = build_alerts(pid, data['tasks'], data['links'], as_of)
+    data['capabilities']['alerts'] = True
+    data['alerts_meta'] = {
+        'evaluated_on': as_of.isoformat(),
+        'timezone': str(project_timezone),
+        'mode': 'computed',
+        'delay_threshold_pp': float(DELAY_THRESHOLD_PP),
+        'progress_method': 'linear_calendar_days',
+    }
     return {**data, 'project': {'id': pid, 'name': project.name, 'code': project.code,
                               'start_date': project.start_date.isoformat(),
                               'pk_start': data['pk_start'], 'pk_end': data['pk_end']},
