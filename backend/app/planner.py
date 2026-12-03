@@ -1,5 +1,6 @@
 """Focused KSG scheduling API and semantic black box. No screen/key recording."""
 import json
+from decimal import Decimal
 from datetime import date, datetime, timedelta
 from uuid import UUID
 from typing import Literal
@@ -9,10 +10,10 @@ from pydantic import Field
 from sqlalchemy import select, func
 from sqlalchemy.dialects.postgresql import insert
 from .db import session, Session
-from .models import Work, Project, Dependency, Contractor, Membership, User, TraceSession, TraceEvent, Axis, Progress, uid
+from .models import Work, Project, Dependency, Contractor, Membership, User, TraceSession, TraceEvent, Axis, Progress, Inspection, Remark, uid
 from .schemas import Input
 from .security import current, membership, contractor_only
-from .services import fail, dump, event
+from .services import fail, dump, event, amount
 
 router = APIRouter(prefix='/api/projects/{pid}', tags=['КСГ и чёрный ящик'])
 
@@ -24,6 +25,12 @@ class TaskInput(Input):
     duration_days: int = Field(ge=1, le=3650, strict=True)
     predecessor_ids: list[str] = Field(default_factory=list, max_length=200)
     version: int = Field(default=1, ge=1)
+    section: str | None = Field(default=None, min_length=1, max_length=200)
+    unit: Literal['м', 'м³', 'м²', 'шт', 'т'] | None = None
+    volume: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=3, allow_inf_nan=False)
+    axis_id: str | None = None
+    pk_start: int | None = Field(default=None, ge=0, strict=True)
+    pk_end: int | None = Field(default=None, ge=0, strict=True)
 
 
 class VersionInput(Input):
@@ -104,8 +111,9 @@ def snapshot(db, pid, user, *, detailed=False):
     data.update(schema_version=2,
                 pk_start=min((a.start_m for a in axes), default=None),
                 pk_end=max((a.end_m for a in axes), default=None),
+                axes=[{'id': a.id, 'name': a.name, 'path': a.path, 'start_m': a.start_m, 'end_m': a.end_m} for a in axes],
                 alerts=[], modules=[],
-                capabilities={'accepted_progress': True, 'alerts': False,
+                capabilities={'accepted_progress': True, 'task_details_edit': True, 'alerts': False,
                               'modules': False, 'playback': False,
                               'costs': False, 'resource_assignments': False})
     return data
@@ -117,6 +125,7 @@ def schedule_task_details(work, accepted_volume):
     actual = float(accepted_volume or 0)
     return {
         'section': work.section,
+        'axis_id': work.axis_id if work.linear else None,
         'pk_start': work.start_m if work.linear else None,
         'pk_end': work.end_m if work.linear else None,
         'unit': work.unit,
@@ -127,6 +136,49 @@ def schedule_task_details(work, accepted_volume):
         'actual_start': work.actual_start.isoformat() if work.actual_start else None,
         'actual_end': work.actual_end.isoformat() if work.actual_end else None,
     }
+
+
+def apply_task_details(db, pid, work, data, *, creating=False):
+    """Update planning metadata without changing accepted fact or historical evidence."""
+    accepted = Decimal(0) if creating else amount(db, work.id)
+    previous = None if creating else schedule_task_details(work, accepted)
+    planned = data.volume if data.volume is not None else work.planned
+    unit = data.unit if data.unit is not None else work.unit
+    if planned < accepted:
+        fail('План меньше уже принятого объёма')
+    if work.status == 'completed' and planned != accepted:
+        fail('Для завершённой работы план должен совпадать с принятым объёмом')
+
+    # Omitted geometry preserves existing values; explicit null axis means non-linear.
+    geometry_fields = {'axis_id', 'pk_start', 'pk_end'} & data.model_fields_set
+    axis_id = data.axis_id if 'axis_id' in geometry_fields else work.axis_id
+    start = data.pk_start if 'pk_start' in geometry_fields else work.start_m
+    end = data.pk_end if 'pk_end' in geometry_fields else work.end_m
+    if geometry_fields:
+        if axis_id is None:
+            if start is not None or end is not None:
+                fail('Для пикетажа выберите железнодорожную ось')
+        else:
+            axis = db.scalar(select(Axis).where(Axis.id == axis_id, Axis.project_id == pid))
+            if not axis or start is None or end is None or not axis.start_m <= start <= end <= axis.end_m:
+                fail('Диапазон пикетов должен находиться внутри оси проекта')
+
+    geometry_changed = (axis_id, start, end) != (work.axis_id, work.start_m, work.end_m)
+    if not creating and (geometry_changed or unit != work.unit):
+        # Even a corrected-to-zero volume can have historical records.
+        has_history = any(db.scalar(select(model.id).where(model.project_id == pid,
+                          model.work_id == work.id).limit(1)) is not None
+                          for model in (Progress, Inspection, Remark))
+        if has_history:
+            fail('Нельзя менять ось, пикетаж или единицу измерения работы с историей стройконтроля', 409)
+
+    if data.section is not None:
+        work.section = data.section
+    work.planned, work.unit = planned, unit
+    if geometry_fields:
+        work.axis_id, work.start_m, work.end_m = axis_id, start, end
+        work.linear = axis_id is not None
+    return previous, schedule_task_details(work, accepted)
 
 
 def topo(tasks, predecessors):
@@ -263,11 +315,13 @@ def create_task(pid: str, data: TaskInput, request: Request, db=Depends(session)
     work = Work(project_id=pid, code=data.code, title=data.title, start_date=data.start_date,
                 end_date=data.start_date + timedelta(days=data.duration_days - 1),
                 responsible_id=user.id, contractor_id=contractor.id, linear=False,
-                location='Контрольно-сетевой график', unit='шт', planned=1)
+                location='Контрольно-сетевой график', unit='шт', planned=Decimal(1),
+                section='Основные работы', status='planned')
+    _, details_after = apply_task_details(db, pid, work, data, creating=True)
     db.add(work); db.flush()
     set_predecessors(db, pid, work.id, data.predecessor_ids, user)
     event(db, user, pid, 'Создана работа КСГ', work)
-    mutation_record(db, user, pid, context, 'task.create', data.model_dump(mode='json'), {'task_id': work.id, 'ok': True})
+    mutation_record(db, user, pid, context, 'task.create', data.model_dump(mode='json'), {'task_id': work.id, 'ok': True, 'task_details_after': details_after})
     db.commit()
     return get_schedule(pid, db, user)
 
@@ -275,19 +329,20 @@ def create_task(pid: str, data: TaskInput, request: Request, db=Depends(session)
 @router.put('/schedule/tasks/{wid}')
 def update_task(pid: str, wid: str, data: TaskInput, request: Request, db=Depends(session), user=Depends(current)):
     context = mutation_context(db, user, pid, request)
-    work = db.scalar(select(Work).where(Work.id == wid, Work.project_id == pid, Work.archived == False).with_for_update())
+    work = db.scalar(select(Work).where(Work.id == wid, Work.project_id == pid, Work.archived == False).with_for_update().execution_options(populate_existing=True))
     if not work:
         fail('Работа не найдена', 404)
     if work.version != data.version:
         fail('График уже изменился. Обновите его и повторите действие.', 409)
     validate_task(db, pid, data, wid)
     before = dump(work)
+    details_before, details_after = apply_task_details(db, pid, work, data)
     work.code, work.title, work.start_date = data.code, data.title, data.start_date
     work.end_date = data.start_date + timedelta(days=data.duration_days - 1)
     work.version += 1
     set_predecessors(db, pid, wid, data.predecessor_ids, user)
     event(db, user, pid, 'Изменена работа КСГ', work, before)
-    mutation_record(db, user, pid, context, 'task.update', data.model_dump(mode='json'), {'task_id': wid, 'ok': True})
+    mutation_record(db, user, pid, context, 'task.update', data.model_dump(mode='json', exclude_unset=True), {'task_id': wid, 'ok': True, 'task_details_before': details_before, 'task_details_after': details_after})
     db.commit()
     return get_schedule(pid, db, user)
 
@@ -295,7 +350,7 @@ def update_task(pid: str, wid: str, data: TaskInput, request: Request, db=Depend
 @router.post('/schedule/tasks/{wid}/archive')
 def archive_task(pid: str, wid: str, data: VersionInput, request: Request, db=Depends(session), user=Depends(current)):
     context = mutation_context(db, user, pid, request)
-    work = db.scalar(select(Work).where(Work.id == wid, Work.project_id == pid, Work.archived == False).with_for_update())
+    work = db.scalar(select(Work).where(Work.id == wid, Work.project_id == pid, Work.archived == False).with_for_update().execution_options(populate_existing=True))
     if not work:
         fail('Работа не найдена', 404)
     if work.version != data.version:
@@ -311,7 +366,7 @@ def archive_task(pid: str, wid: str, data: VersionInput, request: Request, db=De
 @router.post('/schedule/recalculate')
 def recalculate(pid: str, data: RecalculateInput, request: Request, db=Depends(session), user=Depends(current)):
     context = mutation_context(db, user, pid, request)
-    tasks = list(db.scalars(select(Work).where(Work.project_id == pid, Work.archived == False).with_for_update()))
+    tasks = list(db.scalars(select(Work).where(Work.project_id == pid, Work.archived == False).with_for_update().execution_options(populate_existing=True)))
     if {w.id: w.version for w in tasks} != data.versions:
         fail('Состав или версии работ изменились. Обновите график.', 409)
     ids, preds = {w.id: w for w in tasks}, {w.id: [] for w in tasks}
